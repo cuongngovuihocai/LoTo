@@ -2,7 +2,14 @@
 <html lang="vi">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+    <meta name="theme-color" content="#991b1b">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <meta name="apple-mobile-web-app-title" content="Lô Tô Việt">
+    <link rel="manifest" href="manifest.json">
+    <link rel="apple-touch-icon" href="assets/icon-192.png">
     <title>Lô Tô Đại Cát - Người Chơi</title>
     <script src="https://cdn.tailwindcss.com"></script>
     <script src="https://www.gstatic.com/firebasejs/8.10.0/firebase-app.js"></script>
@@ -30,6 +37,12 @@
                 <input type="number" id="input-room" placeholder="6 chữ số" class="w-full p-4 bg-slate-50 border-2 border-slate-200 rounded-2xl text-slate-900 font-bold outline-none">
             </div>
             <button onclick="handleJoinRoom()" class="w-full bg-red-600 text-white font-sigmar text-xl py-4 rounded-2xl shadow-lg transform active:scale-95 transition-all">VÀO PHÒNG</button>
+            <button id="btn-install-pwa" onclick="installPWA()" class="hidden w-full bg-yellow-500 hover:bg-yellow-400 text-red-950 font-black text-sm py-3 rounded-2xl shadow-md uppercase transition-all">
+                📲 Cài App vào màn hình chính
+            </button>
+            <p id="ios-install-hint" class="hidden text-[11px] text-center text-red-700 font-bold bg-yellow-50 border border-yellow-300 rounded-xl p-2">
+                📲 iPhone: Bấm nút <b>Chia sẻ (⬆️)</b>, chọn <b>Thêm vào MH chính</b> để dùng như App!
+            </p>
         </div>
     </div>
     <div class="mt-8 flex flex-col items-center gap-2">             
@@ -164,6 +177,43 @@
 <script src="js/firebase-config.js?v=tet2027_sec"></script>
 <script src="js/loto-logic.js?v=tet2027_sec"></script>
 <script src="js/player.js?v=tet2027_sec"></script>
+<script>
+    let deferredInstallPrompt = null;
 
+    if ('serviceWorker' in navigator) {
+        window.addEventListener('load', () => {
+            navigator.serviceWorker.register('./sw.js')
+                .then(() => console.log('PWA Service Worker đã sẵn sàng!'))
+                .catch((err) => console.warn('Lỗi đăng ký SW:', err));
+        });
+    }
+
+    // Android / Chrome Desktop: Hiện nút cài đặt trực tiếp
+    window.addEventListener('beforeinstallprompt', (e) => {
+        e.preventDefault();
+        deferredInstallPrompt = e;
+        const btn = document.getElementById('btn-install-pwa');
+        if (btn) btn.classList.remove('hidden');
+    });
+
+    function installPWA() {
+        if (!deferredInstallPrompt) return;
+        deferredInstallPrompt.prompt();
+        deferredInstallPrompt.userChoice.then(() => {
+            deferredInstallPrompt = null;
+            const btn = document.getElementById('btn-install-pwa');
+            if (btn) btn.classList.add('hidden');
+        });
+    }
+
+    // iOS Safari: Hiện hướng dẫn thêm vào màn hình chính nếu chưa chạy ở chế độ App
+    const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) && !window.MSStream;
+    const isStandalone = window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone;
+    if (isIOS && !isStandalone) {
+        const hint = document.getElementById('ios-install-hint');
+        if (hint) hint.classList.remove('hidden');
+    }
+</script>
+    
 </body>
 </html>
