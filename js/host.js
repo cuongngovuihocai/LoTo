@@ -1,9 +1,14 @@
 /**
  * HOST.JS - LÔ TÔ TẾT ĐẠI CÁT
- * Bản nâng cấp: Hỗ trợ nhiều người cùng "Kinh" (Đồng chiến thắng) + VAR từng vé
+ * Bản bảo mật Mức 1 + Mức 2:
+ * - Xác thực chủ phòng bằng Firebase Anonymous Auth (hostUid)
+ * - Khôi phục trạng thái bàn chơi nếu Host lỡ F5
+ * - Khóa cứng & kiểm tra cấu trúc vé khi Bắt đầu (chống F12 sửa vé)
+ * - Hỗ trợ nhiều người cùng "Kinh" (Đồng chiến thắng) + VAR từng vé
  */
 
 let roomId = null;
+let hostUid = null;
 let allNumbersPool = [];
 let drawnHistory = [];
 let isGameRunning = false;
@@ -17,17 +22,29 @@ let resetConfirmState = false;
 let varTimeout = null;
 
 // Quản lý phiên kiểm tra nhiều người cùng Kinh
-const CLAIM_WAIT_SECONDS = 4; // Thời gian chờ gom thêm người cùng Kinh (giây)
+const CLAIM_WAIT_SECONDS = 4;
 let claimWindowTimer = null;
 let claimWindowRemaining = 0;
 let isClaimWindowStarted = false;
 let currentEvaluatedClaims = [];
 
-// Đợi trang web tải xong mới chạy
+// Lưu dữ liệu người chơi và bản sao vé đã khóa khi bắt đầu ván
+let latestPlayersData = {};
+let lockedPlayerTickets = {};
+
 document.addEventListener('DOMContentLoaded', () => {
-    initRoom();
     initBoardUI();
     initCageBalls();
+
+    ensureAnonymousAuth()
+        .then((user) => {
+            hostUid = user.uid;
+            initRoom();
+        })
+        .catch((err) => {
+            console.error("Lỗi xác thực Firebase Auth:", err);
+            showToast("❌ Lỗi xác thực! Hãy kiểm tra Anonymous Auth trên Firebase.");
+        });
 });
 
 function initRoom() {
@@ -37,23 +54,102 @@ function initRoom() {
     if (!roomId) {
         roomId = Math.floor(100000 + Math.random() * 900000).toString();
         db.ref(`rooms/${roomId}`).set({
+            hostUid: hostUid,
             status: 'WAITING',
             current_number: 0,
             history: [],
             created_at: Date.now()
         }).then(() => {
             window.history.pushState({}, '', `?room=${roomId}`);
+            document.getElementById('display-room-id').innerText = roomId;
             setupListeners();
+        }).catch((err) => {
+            console.error("Lỗi tạo phòng:", err);
+            showToast("❌ Không thể tạo phòng. Vui lòng tải lại trang!");
         });
     } else {
-        setupListeners();
+        // Kiểm tra quyền chủ phòng khi mở lại link ?room=...
+        db.ref(`rooms/${roomId}`).once('value', (snapshot) => {
+            if (!snapshot.exists()) {
+                alert("⚠️ Phòng này không tồn tại hoặc đã bị xoá!");
+                window.location.href = 'index.html';
+                return;
+            }
+
+            const roomData = snapshot.val();
+            if (roomData.hostUid !== hostUid) {
+                alert("⛔ Bạn không phải Nhà cái của phòng này!");
+                window.location.href = 'index.html';
+                return;
+            }
+
+            document.getElementById('display-room-id').innerText = roomId;
+            restoreRoomStateOnHost(roomData);
+            setupListeners();
+        }).catch((err) => {
+            console.error("Lỗi kiểm tra phòng:", err);
+            showToast("❌ Không có quyền truy cập phòng!");
+        });
     }
-    document.getElementById('display-room-id').innerText = roomId;
+}
+
+/**
+ * Khôi phục trạng thái bàn chơi nếu Nhà cái F5 tải lại trang
+ */
+function restoreRoomStateOnHost(roomData) {
+    latestPlayersData = roomData.players || {};
+
+    let restoredHistory = [];
+    if (Array.isArray(roomData.history)) {
+        restoredHistory = roomData.history.map(Number);
+    } else if (roomData.history && typeof roomData.history === 'object') {
+        restoredHistory = Object.values(roomData.history).map(Number);
+    }
+    drawnHistory = restoredHistory;
+
+    const drawnSet = new Set(drawnHistory);
+    allNumbersPool = [];
+    for (let i = 1; i <= 90; i++) {
+        if (!drawnSet.has(i)) allNumbersPool.push(i);
+    }
+    for (let i = allNumbersPool.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [allNumbersPool[i], allNumbersPool[j]] = [allNumbersPool[j], allNumbersPool[i]];
+    }
+
+    drawnHistory.forEach(num => {
+        const cell = document.getElementById(`cell-${num}`);
+        if (cell) cell.classList.add('active');
+    });
+
+    if (drawnHistory.length > 0) {
+        const lastNum = drawnHistory[drawnHistory.length - 1];
+        const currentEl = document.getElementById('current-num');
+        currentEl.innerText = lastNum;
+        currentEl.classList.remove('hidden');
+        updateProgressBar();
+        renderRecentNumbers();
+    }
+
+    if (roomData.status === 'PLAYING') {
+        isGameRunning = true;
+        document.getElementById('btn-draw').disabled = false;
+        document.getElementById('btn-start').innerText = "VÁN ĐANG CHẠY";
+        document.getElementById('btn-start').disabled = true;
+        lockAllValidPlayerTickets();
+    } else if (roomData.status === 'ENDED') {
+        isGameRunning = false;
+        document.getElementById('btn-draw').disabled = true;
+        document.getElementById('btn-start').innerText = "VÁN ĐÃ KẾT THÚC";
+        document.getElementById('btn-start').disabled = true;
+        lockAllValidPlayerTickets();
+    }
 }
 
 function setupListeners() {
     db.ref(`rooms/${roomId}/players`).on('value', (snapshot) => {
-        renderPlayerList(snapshot.val());
+        latestPlayersData = snapshot.val() || {};
+        renderPlayerList(latestPlayersData);
     });
 
     db.ref(`rooms/${roomId}/claims`).on('value', (snapshot) => {
@@ -80,7 +176,7 @@ function renderPlayerList(players) {
     if (!listContainer) return;
 
     listContainer.innerHTML = '';
-    if (!players) {
+    if (!players || Object.keys(players).length === 0) {
         countDisplay.innerText = "0";
         listContainer.innerHTML = '<p class="text-center text-[10px] text-yellow-900/50 italic py-4">Chưa có khách vào...</p>';
         return;
@@ -92,10 +188,9 @@ function renderPlayerList(players) {
     entries.forEach(([id, data]) => {
         const maxV = data.maxTickets || 0;
         const isApproved = maxV > 0;
-        const isReady = data.status === 'READY'; // Kiểm tra xem khách đã chọn vé xong chưa
+        const isReady = data.status === 'READY';
 
         const item = document.createElement('div');
-        // Trạng thái: Đỏ nhấp nháy (Chưa cấp) -> Đỏ nhạt (Đã cấp nhưng đang chọn) -> Xanh (Đã xong)
         let statusClass = '';
         if (!isApproved) statusClass = 'bg-red-600/20 border-red-500 animate-pulse';
         else if (isReady) statusClass = 'bg-green-900/30 border-green-500 shadow-[0_0_10px_rgba(34,197,94,0.2)]';
@@ -106,7 +201,6 @@ function renderPlayerList(players) {
         item.innerHTML = `
             <div class="flex flex-col flex-1">
                 <div class="flex items-center gap-2">
-                    <!-- Đèn báo trạng thái -->
                     <div class="w-1.5 h-1.5 rounded-full ${isReady ? 'bg-green-400 shadow-[0_0_5px_#4ade80]' : 'bg-slate-600'}"></div>
                     <span class="font-bold text-xs ${isApproved ? 'text-green-100' : 'text-red-400'}">${escapeHtml(data.name)}</span>
                 </div>
@@ -116,17 +210,14 @@ function renderPlayerList(players) {
             </div>
             
             <div class="flex items-center gap-1 bg-black/40 p-1 rounded-lg ml-2">
-                <!-- Nút Giảm Vé (-) -->
                 <button onclick="changeMaxTickets('${id}', ${Math.max(0, maxV - 1)})" 
                     class="bg-red-700 hover:bg-red-600 text-white w-6 h-6 rounded border border-red-500 flex items-center justify-center font-bold transition-colors">-</button>
                 
                 <span class="text-xs font-bold w-5 text-center text-white">${maxV}</span>
                 
-                <!-- Nút Tăng Vé (+) -->
                 <button onclick="changeMaxTickets('${id}', ${Math.min(6, maxV + 1)})" 
                     class="bg-green-700 hover:bg-green-600 text-white w-6 h-6 rounded border border-green-500 flex items-center justify-center font-bold transition-colors">+</button>
 
-                <!-- Nút Đá Người Chơi (x) -->
                 <button onclick="kickPlayer('${id}')" 
                     class="ml-1 bg-slate-700 hover:bg-slate-600 text-white w-6 h-6 rounded border border-slate-500 flex items-center justify-center font-bold transition-colors" title="Đuổi khỏi phòng">
                     ✕
@@ -137,10 +228,69 @@ function renderPlayerList(players) {
     });
 }
 
-// Hàm gửi lệnh đổi hạn mức lên Firebase
 function changeMaxTickets(pId, newVal) {
-    if (newVal < 1 || newVal > 6) return; // Giới hạn 1-6 vé
+    if (newVal < 1 || newVal > 6) return;
     db.ref(`rooms/${roomId}/players/${pId}`).update({ maxTickets: newVal });
+}
+
+// --- KIỂM TRA & KHÓA VÉ HỢP LỆ (CHỐNG GIAN LẬN) ---
+
+/**
+ * Kiểm tra vé có đúng cấu trúc Lô Tô chuẩn: 3 hàng x 9 cột, mỗi hàng 5 số từ 1-90, không trùng số
+ */
+function isValidTicketStructure(ticket) {
+    if (!Array.isArray(ticket) || ticket.length !== 3) return false;
+    const uniqueNums = new Set();
+
+    for (const row of ticket) {
+        if (!Array.isArray(row) || row.length !== 9) return false;
+        let rowCount = 0;
+        for (const cell of row) {
+            const num = Number(cell);
+            if (!Number.isInteger(num) || num < 0 || num > 90) return false;
+            if (num !== 0) {
+                rowCount++;
+                uniqueNums.add(num);
+            }
+        }
+        if (rowCount !== 5) return false;
+    }
+
+    return uniqueNums.size === 15;
+}
+
+/**
+ * Chụp & khóa cứng toàn bộ vé hợp lệ của người chơi vào RAM máy Host khi bắt đầu ván
+ */
+function lockAllValidPlayerTickets() {
+    lockedPlayerTickets = {};
+    Object.entries(latestPlayersData || {}).forEach(([pId, pData]) => {
+        const maxV = Number(pData.maxTickets || 0);
+        const tickets = Array.isArray(pData.tickets) ? pData.tickets : [];
+
+        if (maxV > 0 && tickets.length > 0 && tickets.length <= maxV && tickets.every(isValidTicketStructure)) {
+            lockedPlayerTickets[pId] = JSON.parse(JSON.stringify(tickets));
+        }
+    });
+}
+
+/**
+ * Đối chiếu bộ số người chơi báo Kinh có thực sự nằm trên vé đã chốt hay không
+ */
+function doesRowExistInPlayerTickets(pId, winningRow) {
+    const tickets = lockedPlayerTickets[pId];
+    if (!Array.isArray(tickets) || tickets.length === 0) return false;
+    if (!Array.isArray(winningRow) || winningRow.length !== 5) return false;
+
+    const claimSorted = winningRow.map(Number).slice().sort((a, b) => a - b);
+
+    return tickets.some(ticket =>
+        ticket.some(row => {
+            const rowNums = row.filter(n => Number(n) !== 0).map(Number).sort((a, b) => a - b);
+            if (rowNums.length !== claimSorted.length) return false;
+            return rowNums.every((val, idx) => val === claimSorted[idx]);
+        })
+    );
 }
 
 // --- NÚT BẮT ĐẦU ---
@@ -149,11 +299,13 @@ function handleStartGame() {
     if (!startConfirmState) {
         startConfirmState = true;
         btn.innerText = "🛑 SẴN SÀNG?";
-        btn.style.backgroundColor = "#f97316"; // Màu cam
+        btn.style.backgroundColor = "#f97316";
         setTimeout(() => {
             startConfirmState = false;
-            btn.innerText = "BẮT ĐẦU";
-            btn.style.backgroundColor = "#16a34a"; // Màu xanh gốc
+            if (!btn.disabled) {
+                btn.innerText = "BẮT ĐẦU";
+                btn.style.backgroundColor = "#16a34a";
+            }
         }, 3000);
     } else {
         startConfirmState = false;
@@ -175,7 +327,6 @@ function forceResetGame() {
         }, 3000);
     } else {
         resetConfirmState = false;
-        // Thực hiện logic Reset
         isGameRunning = false;
         isSpinning = false;
         if (autoDrawInterval) {
@@ -187,6 +338,7 @@ function forceResetGame() {
         clearAllVarTimers();
         isClaimWindowStarted = false;
         currentEvaluatedClaims = [];
+        lockedPlayerTickets = {};
         document.getElementById('winner-modal').classList.add('hidden');
 
         db.ref(`rooms/${roomId}`).update({
@@ -203,6 +355,8 @@ function forceResetGame() {
         initBoardUI();
         document.getElementById('current-num').classList.add('hidden');
         document.getElementById('btn-draw').disabled = true;
+        updateProgressBar();
+        renderRecentNumbers();
 
         const btnStart = document.getElementById('btn-start');
         btnStart.innerText = "BẮT ĐẦU";
@@ -248,11 +402,16 @@ function startGame() {
     currentEvaluatedClaims = [];
     document.getElementById('winner-modal').classList.add('hidden');
 
+    // Khóa toàn bộ vé hợp lệ của người chơi trước khi quay số
+    lockAllValidPlayerTickets();
+
     initBoardUI();
     document.getElementById('current-num').classList.add('hidden');
     document.getElementById('btn-draw').disabled = false;
     document.getElementById('btn-start').innerText = "VÁN ĐANG CHẠY";
     document.getElementById('btn-start').disabled = true;
+    updateProgressBar();
+    renderRecentNumbers();
 
     db.ref(`rooms/${roomId}`).update({
         status: 'PLAYING',
@@ -266,7 +425,7 @@ function startGame() {
     showToast("✨ VẠN SỰ NHƯ Ý - VÁN MỚI BẮT ĐẦU!");
 }
 
-// 1. Tạo bóng với các biến quỹ đạo ngẫu nhiên (CSS Variables)
+// 1. Tạo bóng lồng cầu
 function initCageBalls() {
     const cage = document.getElementById('cage-balls');
     cage.innerHTML = '';
@@ -290,7 +449,7 @@ function initCageBalls() {
     }
 }
 
-// 2. Quay số với hiệu ứng bóng nhảy loạn xạ
+// 2. Quay số
 function drawNumber() {
     if (isSpinning || !isGameRunning || allNumbersPool.length === 0) return;
 
@@ -394,7 +553,7 @@ window.speechSynthesis.onvoiceschanged = () => {
 };
 
 // ==========================================
-// HỆ THỐNG VAR ĐA NGƯỜI CHƠI (ĐỒNG KINH)
+// HỆ THỐNG VAR ĐA NGƯỜI CHƠI + CHỐNG GIAN LẬN
 // ==========================================
 
 function clearAllVarTimers() {
@@ -425,7 +584,22 @@ function evaluateSingleClaim(claim) {
     const winningRow = Array.isArray(claim.winningRow) ? claim.winningRow.map(Number) : [];
     const safeName = escapeHtml(claim.name || 'Ẩn danh');
 
-    const isLegit = winningRow.length > 0 && winningRow.every(num => serverHistory.includes(num));
+    // 1. KIỂM TRA CHỐNG F12 SỬA VÉ: Đối chiếu với vé đã khóa trên RAM Host
+    if (!doesRowExistInPlayerTickets(claim.playerId, winningRow)) {
+        return {
+            playerId: claim.playerId,
+            name: claim.name || 'Ẩn danh',
+            winningRow,
+            timestamp: claim.timestamp || 0,
+            status: 'CHEAT',
+            reason: 'GIAN LẬN!',
+            description: `${safeName} báo bộ số KHÔNG KHỚP với vé đã chốt đầu ván!`,
+            badgeClass: 'text-rose-300 bg-rose-950 border-rose-500'
+        };
+    }
+
+    // 2. Kiểm tra xem các số báo có nằm trong lịch sử đã xổ không
+    const isLegit = winningRow.length === 5 && winningRow.every(num => serverHistory.includes(num));
 
     if (!isLegit) {
         return {
@@ -440,7 +614,7 @@ function evaluateSingleClaim(claim) {
         };
     }
 
-    // Host tự tính lại vị trí số cuối cùng của hàng trúng để tránh lệch thiết bị
+    // 3. Tự tính vị trí số cuối cùng của hàng trúng để kiểm tra trễ
     let calculatedLastIndex = -1;
     winningRow.forEach(num => {
         const idx = serverHistory.indexOf(num);
@@ -451,7 +625,6 @@ function evaluateSingleClaim(claim) {
 
     const currentServerIndex = serverHistory.length - 1;
 
-    // Kiểm tra trễ (Dung sai 1 số)
     if (calculatedLastIndex >= currentServerIndex - 1) {
         return {
             playerId: claim.playerId,
@@ -497,13 +670,11 @@ function handleClaimsUpdate(claimsObj) {
         return;
     }
 
-    // Hủy bộ đếm 8 giây của lệnh phạt cũ nếu có VAR mới đến
     if (varTimeout) {
         clearTimeout(varTimeout);
         varTimeout = null;
     }
 
-    // 1. Tạm dừng quay số để gom & kiểm tra vé
     isGameRunning = false;
     document.getElementById('btn-draw').disabled = true;
     if (autoDrawInterval) {
@@ -512,11 +683,12 @@ function handleClaimsUpdate(claimsObj) {
         document.getElementById('auto-draw-toggle').checked = false;
     }
 
-    // 2. Sắp xếp theo thời gian bấm và chấm điểm VAR từng người
-    const claimsList = Object.values(claimsObj).sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
+    const claimsList = Object.entries(claimsObj)
+        .map(([key, val]) => ({ ...val, playerId: key }))
+        .sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
+
     currentEvaluatedClaims = claimsList.map(evaluateSingleClaim);
 
-    // 3. Khởi động cửa sổ chờ 4 giây (chỉ chạy 1 lần khi nhận người đầu tiên)
     if (!isClaimWindowStarted) {
         isClaimWindowStarted = true;
         claimWindowRemaining = CLAIM_WAIT_SECONDS;
@@ -536,7 +708,6 @@ function handleClaimsUpdate(claimsObj) {
         updateWindowStatusUI();
     }
 
-    // 4. Vẽ danh sách người báo Kinh lên Modal Host
     renderClaimsModalList();
     updateVerifyButtons();
     winnerModal.classList.remove('hidden');
@@ -596,7 +767,7 @@ function updateVerifyButtons() {
     } else {
         btnWin.classList.add('hidden');
         btnWin.disabled = true;
-        btnReject.innerText = "❌ XÁC NHẬN KINH SAI / TRỄ (CHƠI TIẾP)";
+        btnReject.innerText = "❌ XÁC NHẬN KINH SAI / GIAN LẬN (CHƠI TIẾP)";
     }
 }
 
@@ -614,7 +785,6 @@ function verifyWinner(isValid) {
     const invalidClaims = currentEvaluatedClaims.filter(c => c.status !== 'VALID');
 
     if (isValid && validWinners.length > 0) {
-        // CHỐT THẮNG THẬT (1 hoặc nhiều người đồng thắng)
         const payload = {
             status: 'VERIFIED',
             winners: validWinners.map(w => ({
@@ -632,6 +802,7 @@ function verifyWinner(isValid) {
         };
 
         db.ref(`rooms/${roomId}`).update({
+            status: 'ENDED',
             var_result: payload,
             claims: null,
             winner: null
@@ -642,7 +813,6 @@ function verifyWinner(isValid) {
             ? `🧧 ĐÃ XÁC NHẬN ${validWinners.length} NGƯỜI ĐỒNG THẮNG!`
             : `🧧 ĐÃ XÁC NHẬN NGƯỜI THẮNG!`);
     } else {
-        // TRƯỜNG HỢP TẤT CẢ KINH SAI HOẶC KINH TRỄ (HOẶC HOST HỦY CHƠI TIẾP)
         const rejectedList = currentEvaluatedClaims.map(c => ({
             playerId: c.playerId,
             name: c.name,
@@ -694,5 +864,6 @@ function showToast(msg) {
 function kickPlayer(pId) {
     if (confirm("Bạn muốn mời người chơi này ra khỏi phòng?")) {
         db.ref(`rooms/${roomId}/players/${pId}`).remove();
+        delete lockedPlayerTickets[pId];
     }
 }
