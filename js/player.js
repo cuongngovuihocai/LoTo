@@ -1,13 +1,13 @@
 /**
  * PLAYER.JS - PHIÊN BẢN LÔ TÔ TẾT ĐẠI CÁT 2026
- * TRẠNG THÁI: FULL VERSION (400+ LINES)
- * TÍNH NĂNG: 
+ * Bản nâng cấp: Hỗ trợ nhiều người cùng "Kinh" (Đồng chiến thắng)
+ * TÍNH NĂNG:
  * - Chống nhân đôi người chơi (Dùng 1 ID duy nhất)
  * - Khống chế số vé tối đa từ Nhà cái (Real-time)
  * - Chế độ Dò Thủ công / Tự động (Manual / Auto)
  * - Hiệu ứng Missed-pulse (Nhắc số khi dò sót)
  * - Tự động tô màu Vàng hàng đủ 5 số
- * - Xử lý thông báo VAR (Kinh trễ / Kinh sai / Thắng cuộc)
+ * - Hỗ trợ nhiều người cùng hô Kinh & hiển thị kết quả Đồng chiến thắng
  */
 
 // ==========================================
@@ -16,18 +16,23 @@
 let currentRoomId = null;
 let playerId = null;
 let playerName = "";
-let myTickets = [];           // Chứa dữ liệu 1-6 vé người chơi chọn
-let currentSheet = [];        // Chứa bộ 6 vé đang hiển thị ở sảnh chọn
+let myTickets = [];              // Chứa dữ liệu 1-6 vé người chơi chọn
+let currentSheet = [];           // Chứa bộ 6 vé đang hiển thị ở sảnh chọn
 let selectedIndices = new Set(); // Lưu index các vé đang được click chọn (0-5)
-let myMaxTickets = 0;         // Hạn mức vé Nhà cái cấp (Mặc định 0 để chờ duyệt)
+let myMaxTickets = 0;            // Hạn mức vé Nhà cái cấp (Mặc định 0 để chờ duyệt)
 
-let isAutoMode = false;       // Trạng thái nút gạt Dò tự động
-let serverNumbers = [];       // Danh sách các số Nhà cái đã gọi (Array of Numbers)
+let isAutoMode = false;          // Trạng thái nút gạt Dò tự động
+let serverNumbers = [];          // Danh sách các số Nhà cái đã gọi (Array of Numbers)
 let myMarkedNumbers = new Set(); // Danh sách các số người chơi đã click (Set of Numbers)
 
 let isMusicPlaying = false;
-let lastSpokenNum = null; // Để tránh máy đọc lặp đi lặp lại một số
-let wakeLock = null; // Để quản lý việc giữ màn hình luôn sáng
+let lastSpokenNum = null;        // Để tránh máy đọc lặp đi lặp lại một số
+let wakeLock = null;             // Để quản lý việc giữ màn hình luôn sáng
+
+// Trạng thái VAR đa người chơi
+let currentClaims = {};          // Danh sách những người đang hô Kinh trong lượt hiện tại
+let currentVarResult = null;     // Kết quả VAR chính thức từ Nhà cái
+let listeningRoomId = null;      // Tránh gắn trùng listener khi sang ván mới
 
 // Bộ màu sắc rực rỡ cho 6 vé khác nhau
 const TICKET_THEMES = [
@@ -52,11 +57,11 @@ let currentEmptyColor = TICKET_COLORS[0];
  */
 function handleJoinRoom() {
     // GỌI NGAY LẬP TỨC KHI BẤM NÚT
-    primeSpeechForIOS(); 
+    primeSpeechForIOS();
 
     playerName = document.getElementById('input-name').value.trim();
     currentRoomId = document.getElementById('input-room').value.trim();
-    
+
     // 1. Kiểm tra đầu vào
     if (!playerName || !currentRoomId) return showToast("Vui lòng nhập đủ tên và mã phòng!");
 
@@ -69,16 +74,11 @@ function handleJoinRoom() {
     db.ref(`rooms/${currentRoomId}`).once('value', (snapshot) => {
         if (!snapshot.exists()) return showToast("Phòng này không tồn tại!");
 
-        const roomData = snapshot.val();
-        let isReturning = false;
-
         // 4. LOGIC XÁC ĐỊNH ID NGƯỜI CHƠI
         // Nếu trùng mã phòng + trùng tên đã lưu -> Lấy lại ID cũ (khôi phục trạng thái)
         if (savedRoom === currentRoomId && savedName === playerName && savedId) {
             playerId = savedId;
-            isReturning = true;
         } else {
-
             // Nếu là người mới hoàn toàn -> Tạo mã ID mới trên Firebase
             const playerRef = db.ref(`rooms/${currentRoomId}/players`).push();
             playerId = playerRef.key;
@@ -90,7 +90,7 @@ function handleJoinRoom() {
         }
 
         const myRef = db.ref(`rooms/${currentRoomId}/players/${playerId}`);
-        
+
         // 5. Cập nhật thông tin lên Server (Dùng .update để không làm mất dữ liệu vé cũ nếu có)
         myRef.update({ name: playerName });
 
@@ -107,8 +107,7 @@ function handleJoinRoom() {
             // Xử lý Lớp phủ chờ Nhà cái phê duyệt vé
             const waitOverlay = document.getElementById('selection-waiting-overlay');
             if (waitOverlay) {
-		
-		// Nếu đã được cấp vé (max > 0) hoặc đã có vé trong tay -> Ẩn lớp phủ
+                // Nếu đã được cấp vé (max > 0) hoặc đã có vé trong tay -> Ẩn lớp phủ
                 if (myMaxTickets > 0 || (data.tickets && data.tickets.length > 0)) {
                     waitOverlay.classList.add('hidden');
                 } else {
@@ -116,29 +115,29 @@ function handleJoinRoom() {
                 }
             }
 
-            // --- QUAN TRỌNG: LOGIC ĐIỀU HƯỚNG MÀN HÌNH THÔNG MINH --
-            
+            // --- LOGIC ĐIỀU HƯỚNG MÀN HÌNH THÔNG MINH ---
+
             // TRƯỜNG HỢP A: Nếu người chơi đã có vé (do quay lại ván đang chơi)
             if (data.tickets && data.tickets.length > 0) {
                 myTickets = data.tickets;
-                
+
                 // Nếu đang ở màn hình Đăng nhập (vừa mới vào lại)
                 if (!document.getElementById('screen-join').classList.contains('hidden')) {
                     document.getElementById('screen-join').classList.add('hidden');
                     document.getElementById('screen-game').classList.remove('hidden');
-                    
+
                     // Khởi động dò lại số và vẽ lại vé
-                    startListeningToFirebase(); 
+                    startListeningToFirebase();
                     renderMyGameTickets();
                 }
-            } 
+            }
             // TRƯỜNG HỢP B: Người mới chưa có vé
             else {
                 // Nếu đang đứng ở màn hình Đăng nhập
                 if (!document.getElementById('screen-join').classList.contains('hidden')) {
                     document.getElementById('screen-join').classList.add('hidden');
                     document.getElementById('screen-selection').classList.remove('hidden');
-                    
+
                     // Chỉ render bộ vé mới nếu màn hình lựa chọn đang trống (tránh lặp vé)
                     if (document.getElementById('sheet-container').innerHTML === "") {
                         renderNewSheet();
@@ -147,18 +146,13 @@ function handleJoinRoom() {
             }
         });
 
-	// 7. KHỞI TẠO CÁC TÍNH NĂNG BỔ TRỢ
-        
-        // Phát nhạc nền Tết 
+        // 7. KHỞI TẠO CÁC TÍNH NĂNG BỔ TRỢ
         if (typeof playBackgroundMusic === "function") {
             playBackgroundMusic();
         }
-        
-        
-        // VỊ TRÍ QUAN TRỌNG: GỌI HÀM CHỐNG TẮT MÀN HÌNH (WAKE LOCK)
-        // Cần gọi ngay sau tương tác người dùng (Click nút Vào phòng)
+
         if (typeof requestWakeLock === "function") {
-            requestWakeLock(); 
+            requestWakeLock();
         }
     });
 }
@@ -168,20 +162,19 @@ function handleJoinRoom() {
  */
 function renderNewSheet() {
     currentSheet = generateLotoSheet(); // Thuật toán từ loto-logic.js
-    selectedIndices.clear(); // Xóa các lựa chọn cũ
-    
+    selectedIndices.clear();            // Xóa các lựa chọn cũ
+
     // Chọn ngẫu nhiên màu cho ô trống của bộ vé này
     currentEmptyColor = TICKET_COLORS[Math.floor(Math.random() * TICKET_COLORS.length)];
-    
+
     const container = document.getElementById('sheet-container');
     container.innerHTML = '';
 
     currentSheet.forEach((ticket, idx) => {
         const ticketDiv = document.createElement('div');
         ticketDiv.id = `select-ticket-${idx}`;
-        // Dùng flex-col để tiêu đề và bảng số khít nhau
         ticketDiv.className = `mini-ticket-box cursor-pointer bg-white rounded-lg border-2 border-slate-300 overflow-hidden flex flex-col transition-all`;
-        
+
         ticketDiv.onclick = () => {
             if (selectedIndices.has(idx)) {
                 selectedIndices.delete(idx);
@@ -211,7 +204,7 @@ function renderNewSheet() {
  * Xác nhận các vé đã chọn và bắt đầu vào trận
  */
 function confirmTickets() {
-    primeSpeechForIOS(); 
+    primeSpeechForIOS();
     if (selectedIndices.size === 0) {
         return showToast("Vui lòng chọn ít nhất 1 vé!");
     }
@@ -219,7 +212,7 @@ function confirmTickets() {
     // Lọc ra danh sách vé người dùng đã chọn
     myTickets = Array.from(selectedIndices).map(idx => currentSheet[idx]);
 
-    // Cập nhật trạng thái READY và danh sách vé lên Firebase (Dùng ID cũ để không bị nhân đôi)
+    // Cập nhật trạng thái READY và danh sách vé lên Firebase
     const playerRef = db.ref(`rooms/${currentRoomId}/players/${playerId}`);
     playerRef.update({
         tickets: myTickets,
@@ -228,11 +221,9 @@ function confirmTickets() {
         if (error) {
             showToast("Lỗi đồng bộ dữ liệu!");
         } else {
-            // Chuyển màn hình
             document.getElementById('screen-selection').classList.add('hidden');
             document.getElementById('screen-game').classList.remove('hidden');
 
-            // Khởi động các hàm lắng nghe Game
             startListeningToFirebase();
             renderMyGameTickets();
         }
@@ -243,16 +234,23 @@ function confirmTickets() {
 // 3. MÀN HÌNH 3: TRONG TRẬN ĐẤU (GAMEPLAY)
 // ==========================================
 
-//Lắng nghe toàn bộ thay đổi từ Nhà cái (Số xổ, Người thắng)
 /**
- * Lắng nghe toàn bộ thay đổi từ Nhà cái (Số xổ, Người thắng, Reset game)
+ * Lắng nghe toàn bộ thay đổi từ Nhà cái (Số xổ, Claims, Kết quả VAR, Reset game)
  */
 function startListeningToFirebase() {
+    // Nếu đã gắn listener cho phòng này rồi (sang ván mới), chỉ cập nhật lại UI
+    if (listeningRoomId === currentRoomId) {
+        updateGameUI();
+        renderAnnouncementState();
+        return;
+    }
+    listeningRoomId = currentRoomId;
+
     // 1. LẮNG NGHE LỊCH SỬ SỐ TỪ HOST
     db.ref(`rooms/${currentRoomId}/history`).on('value', (snapshot) => {
         try {
             const data = snapshot.val();
-            
+
             // Bước A: Chuẩn hóa dữ liệu từ Firebase (Xử lý cả mảng và Object)
             let rawList = [];
             if (Array.isArray(data)) {
@@ -262,30 +260,29 @@ function startListeningToFirebase() {
             }
 
             // =============================================================
-            // LOGIC PHÁT HIỆN LỆNH RESET (TRỌNG TÂM SỬA LỖI)
+            // LOGIC PHÁT HIỆN LỆNH RESET
             // =============================================================
-            // ĐIỀU KIỆN: Danh sách mới TRỐNG (length === 0) 
-            // VÀ Danh sách cũ trong máy ĐANG CÓ SỐ (serverNumbers.length > 0)
             if (rawList.length === 0 && serverNumbers.length > 0) {
-                
                 const screenGame = document.getElementById('screen-game');
-                
-                // Chỉ đẩy về sảnh chọn vé nếu người chơi đang ở trong màn hình bàn cờ
+
                 if (!screenGame.classList.contains('hidden')) {
                     showToast("♻️ VÁN MỚI! MỜI BẠN CHỌN VÉ...");
 
                     // 1. Dọn dẹp dữ liệu cũ trong máy
-                    serverNumbers = [];         // Xóa lịch sử cũ
-                    myMarkedNumbers.clear();    // Xóa các số đã đánh dấu (chấm đỏ)
-                    myTickets = [];             // Xóa vé cũ
-                    selectedIndices.clear();    // Xóa lựa chọn vé cũ
-                    lastSpokenNum = null;       // Reset bộ nhớ giọng đọc
+                    serverNumbers = [];
+                    myMarkedNumbers.clear();
+                    myTickets = [];
+                    selectedIndices.clear();
+                    lastSpokenNum = null;
+                    currentClaims = {};
+                    currentVarResult = null;
+                    document.getElementById('announcement-modal').classList.add('hidden');
 
                     // 2. Chuyển đổi giao diện về Sảnh Chọn Vé
                     screenGame.classList.add('hidden');
                     document.getElementById('screen-selection').classList.remove('hidden');
 
-                    // 3. Báo cáo trạng thái lên Server để Nhà cái thấy đèn đỏ/vàng
+                    // 3. Báo cáo trạng thái lên Server
                     db.ref(`rooms/${currentRoomId}/players/${playerId}`).update({
                         status: 'WAITING_FOR_HOST',
                         tickets: []
@@ -293,112 +290,188 @@ function startListeningToFirebase() {
 
                     // 4. Sinh bộ 6 vé mới cho ván mới
                     renderNewSheet();
-                    
-                    return; // Ngắt hàm tại đây, không chạy các lệnh phía dưới
+                    return;
                 }
-            } 
+            }
+
             // =============================================================
             // LOGIC CẬP NHẬT SỐ BÌNH THƯỜNG
             // =============================================================
             if (rawList.length > 0) {
-                // Cập nhật danh sách "cũ" bằng danh sách "mới" vừa nhận
                 serverNumbers = rawList.map(n => Number(n));
-                
-                // Lấy con số mới nhất để đọc
+
                 const latestNum = serverNumbers[serverNumbers.length - 1];
                 if (latestNum) {
-                    speakNumber(latestNum); // Gọi giọng đọc (đã kèm Audio Ducking)
+                    speakNumber(latestNum);
                 }
 
-                // Nếu đang ở chế độ Dò Tự Động -> Đánh dấu ngay
                 if (isAutoMode) {
                     serverNumbers.forEach(n => myMarkedNumbers.add(Number(n)));
                 }
-                
-                // Vẽ lại giao diện
+
                 requestAnimationFrame(() => {
                     updateGameUI();
                     renderMyGameTickets();
                 });
-                
-                // Rung máy báo hiệu
+
                 if (window.navigator && window.navigator.vibrate) {
-                    try { window.navigator.vibrate(200); } catch(e) {}
+                    try { window.navigator.vibrate(200); } catch (e) {}
                 }
-            } 
-            else {
-                // TRƯỜNG HỢP: Vừa vào phòng, cả server và máy đều chưa có số
-                // (Giúp người chơi ở lại màn hình chờ ván đầu tiên mà không bị đẩy đi)
-                serverNumbers = []; 
+            } else {
+                serverNumbers = [];
                 updateGameUI();
                 renderMyGameTickets();
             }
-
         } catch (err) {
             console.error("Lỗi đồng bộ lịch sử số:", err);
         }
     });
 
-    // 2. LẮNG NGHE THÔNG BÁO WINNER (HỆ THỐNG VAR)
-    db.ref(`rooms/${currentRoomId}/winner`).on('value', (snapshot) => {
-        const winnerData = snapshot.val();
-        const modal = document.getElementById('announcement-modal');
-        
-        if (!winnerData) {
-            // Khi Host Reset hoặc xóa thông báo trúng, tự động đóng Modal
-            if (!modal.classList.contains('hidden')) {
-                modal.classList.add('hidden');
-	// THÊM DÒNG NÀY ĐỂ NGƯỜI CHƠI CŨNG THẤY THÔNG BÁO
-            	showToast("🏁 MỜI CÁC THÁNH DÒ TIẾP...");
-            }
-        } else {
-            // Hiển thị thông báo (Kinh/Thắng/Kinh sai)
-            renderWinnerModalLogic(winnerData);
-        }
+    // 2. LẮNG NGHE DANH SÁCH NGƯỜI HÔ KINH (CLAIMS)
+    db.ref(`rooms/${currentRoomId}/claims`).on('value', (snapshot) => {
+        currentClaims = snapshot.val() || {};
+        renderAnnouncementState();
+    });
+
+    // 3. LẮNG NGHE KẾT QUẢ VAR TỪ NHÀ CÁI (VAR_RESULT)
+    db.ref(`rooms/${currentRoomId}/var_result`).on('value', (snapshot) => {
+        const prevStatus = currentVarResult ? currentVarResult.status : null;
+        currentVarResult = snapshot.val();
+        renderAnnouncementState(prevStatus);
     });
 }
 
-// Hàm phụ trợ vẽ Modal (như cũ, tách ra cho gọn code)
-function renderWinnerModalLogic(winnerData) {
+function escapeHtml(str) {
+    return String(str || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+/**
+ * Hiển thị đồng bộ trạng thái VAR (Đang gom Kinh / Đồng thắng / Phạt VAR)
+ */
+function renderAnnouncementState(prevVarStatus = null) {
     const modal = document.getElementById('announcement-modal');
     const msg = document.getElementById('announce-msg');
     const title = document.getElementById('announce-title');
     const icon = document.getElementById('announce-icon');
     const closeBtn = document.getElementById('btn-close-announce');
+    const meTooBtn = document.getElementById('btn-me-too-kinh');
 
-    modal.classList.remove('hidden');
-    
-    if (winnerData.isVerified === true) {
-        icon.innerText = "👑";
-        title.innerText = "THẮNG CUỘC!";
-        title.className = "text-3xl font-sigmar text-green-600 mb-2 animate-bounce";
+    if (!modal || !msg || !title || !icon || !closeBtn) return;
 
-        // [MỚI] Đọc tên & hàng số an toàn tránh lỗi đứt mạng làm crash UI
-        const safeName = winnerData.name ? winnerData.name.toUpperCase() : "ẨN DANH";
-        const safeRow = winnerData.winningRow ? winnerData.winningRow.join(' - ') : "Đã xác nhận";
+    // TRƯỜNG HỢP 1: Nhà cái đã chốt kết quả VAR (VERIFIED hoặc REJECTED)
+    if (currentVarResult) {
+        modal.classList.remove('hidden');
+        if (meTooBtn) meTooBtn.classList.add('hidden');
 
-        msg.innerHTML = `<span class="text-xl text-red-600 font-bold">CHÚC MỪNG THÁNH ${winnerData.name.toUpperCase()}</span><br><span class="text-[12px] text-slate-500 font-bold">BỘ SỐ MAY MẮN: ${winnerData.winningRow.join(' - ')}</span>`;
-        closeBtn.classList.remove('hidden'); 
-    } else if (winnerData.isRejected === true) {
-        
-	// TRƯỜNG HỢP NHẬN TIN NHẮN PHẠT (VAR)
-	icon.innerText = "❌";
-        title.innerText = winnerData.reason || "KINH SAI!";
-        title.className = "text-3xl font-sigmar text-orange-600 mb-2";
-	
-	// Hiển thị nội dung chi tiết mà Host gửi xuống
-        msg.innerHTML = `
-            <div class="text-slate-800 font-bold mb-2">${winnerData.description || 'VAR không duyệt!'}</div>
-            <div class="text-slate-500 uppercase text-[10px] italic">Ván chơi sẽ tiếp tục sau giây lát...</div>
-        `;
-    
-	} else {
-        icon.innerText = "🔔";
-        title.innerText = "CÓ NGƯỜI KINH!";
-        title.className = "text-3xl font-sigmar text-red-600 mb-2 animate-pulse";
-        const safeName = winnerData.name ? winnerData.name.toUpperCase() : "MỘT THÁNH";
-        msg.innerText = `Đó là ${safeName}. Chờ VAR...`;
+        if (currentVarResult.status === 'VERIFIED') {
+            const winners = Array.isArray(currentVarResult.winners) ? currentVarResult.winners : [];
+            const rejected = Array.isArray(currentVarResult.rejected) ? currentVarResult.rejected : [];
+
+            icon.innerText = "👑";
+            title.innerText = winners.length > 1
+                ? `ĐỒNG CHIẾN THẮNG! (${winners.length} NGƯỜI)`
+                : "THẮNG CUỘC!";
+            title.className = "text-2xl md:text-3xl font-sigmar text-green-600 mb-3 animate-bounce uppercase";
+
+            let html = winners.map(w => {
+                const safeName = escapeHtml((w.name || 'ẨN DANH').toUpperCase());
+                const safeRow = Array.isArray(w.winningRow) ? w.winningRow.join(' - ') : 'Đã xác nhận';
+                const isMe = w.playerId === playerId;
+                return `
+                    <div class="p-3 rounded-xl border-2 ${isMe ? 'bg-yellow-50 border-yellow-400' : 'bg-green-50 border-green-200'} text-left">
+                        <div class="text-base md:text-lg text-red-600 font-black">
+                            🎉 ${safeName} ${isMe ? '<span class="text-xs bg-red-600 text-white px-2 py-0.5 rounded-full ml-1">BẠN</span>' : ''}
+                        </div>
+                        <div class="text-xs text-slate-600 font-bold mt-1">
+                            Bộ số may mắn: ${safeRow}
+                        </div>
+                    </div>
+                `;
+            }).join('');
+
+            if (rejected.length > 0) {
+                html += `
+                    <div class="text-[11px] text-orange-600 bg-orange-50 border border-orange-200 rounded-xl p-2 text-left mt-2">
+                        <b>VAR loại cùng lượt:</b> ${rejected.map(r => `${escapeHtml(r.name)} (${escapeHtml(r.reason)})`).join(', ')}
+                    </div>
+                `;
+            }
+
+            msg.innerHTML = html;
+            closeBtn.classList.remove('hidden');
+            return;
+        }
+
+        if (currentVarResult.status === 'REJECTED') {
+            const rejected = Array.isArray(currentVarResult.rejected) ? currentVarResult.rejected : [];
+
+            icon.innerText = "❌";
+            title.innerText = "VAR TỪ CHỐI!";
+            title.className = "text-2xl md:text-3xl font-sigmar text-orange-600 mb-3 uppercase";
+
+            msg.innerHTML = rejected.map(r => `
+                <div class="p-3 rounded-xl bg-orange-50 border border-orange-200 text-left">
+                    <div class="text-sm font-black text-red-600 uppercase">${escapeHtml(r.name)} — ${escapeHtml(r.reason)}</div>
+                    <div class="text-xs text-slate-700 font-medium mt-1">${escapeHtml(r.description || 'VAR không duyệt!')}</div>
+                </div>
+            `).join('') + `<div class="text-slate-500 uppercase text-[10px] italic mt-2">Ván chơi sẽ tiếp tục sau giây lát...</div>`;
+
+            closeBtn.classList.add('hidden');
+            return;
+        }
+    }
+
+    // TRƯỜNG HỢP 2: Chưa chốt, đang có 1 hoặc nhiều người hô Kinh
+    const claimList = Object.values(currentClaims || {}).sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
+    if (claimList.length > 0) {
+        modal.classList.remove('hidden');
         closeBtn.classList.add('hidden');
+
+        icon.innerText = "🔔";
+        title.innerText = claimList.length > 1
+            ? `CÓ ${claimList.length} NGƯỜI HÔ KINH!`
+            : "CÓ NGƯỜI KINH!";
+        title.className = "text-2xl md:text-3xl font-sigmar text-red-600 mb-3 animate-pulse uppercase";
+
+        const alreadyClaimed = Boolean(currentClaims[playerId]);
+
+        msg.innerHTML = `
+            <div class="space-y-1.5">
+                ${claimList.map((c, i) => `
+                    <div class="px-3 py-2 rounded-xl bg-red-50 border border-red-200 text-red-700 font-black text-sm">
+                        #${i + 1}. ${escapeHtml((c.name || 'MỘT THÁNH').toUpperCase())}
+                    </div>
+                `).join('')}
+            </div>
+            <div class="text-xs text-slate-500 mt-3 italic">
+                ${alreadyClaimed
+                    ? '✅ Bạn đã gửi vé! Đang chờ Nhà cái kiểm tra VAR...'
+                    : 'Đang chờ Nhà cái đối soát... Nếu bạn cũng đủ số, hãy bấm nút bên dưới!'}
+            </div>
+        `;
+
+        if (meTooBtn) {
+            if (alreadyClaimed) {
+                meTooBtn.classList.add('hidden');
+            } else {
+                meTooBtn.classList.remove('hidden');
+            }
+        }
+        return;
+    }
+
+    // TRƯỜNG HỢP 3: Không có claim và không có kết quả -> Đóng modal
+    if (meTooBtn) meTooBtn.classList.add('hidden');
+    if (!modal.classList.contains('hidden')) {
+        modal.classList.add('hidden');
+        if (prevVarStatus === 'REJECTED') {
+            showToast("🏁 MỜI CÁC THÁNH DÒ TIẾP...");
+        }
     }
 }
 
@@ -406,7 +479,7 @@ function renderWinnerModalLogic(winnerData) {
 function renderMyGameTickets() {
     const container = document.getElementById('my-game-tickets');
     if (!container) return;
-    
+
     const scrollPos = container.scrollTop;
     container.innerHTML = '';
 
@@ -415,33 +488,31 @@ function renderMyGameTickets() {
 
     myTickets.forEach((ticket, tIdx) => {
         const ticketCard = document.createElement('div');
-        // Thêm h-fit để vé chỉ cao bằng nội dung bên trong nó
-    ticketCard.className = "bg-white border-[6px] sm:border-8 border-white shadow-2xl rounded-2xl overflow-hidden flex flex-col h-fit transition-all";
-        
+        ticketCard.className = "bg-white border-[6px] sm:border-8 border-white shadow-2xl rounded-2xl overflow-hidden flex flex-col h-fit transition-all";
+
         let rowsHtml = '';
         ticket.forEach((row) => {
             const rowNums = row.filter(n => n !== 0).map(n => Number(n));
             const isWinnerRow = rowNums.length > 0 && rowNums.every(n => activeNumbers.has(n));
 
-            // Dòng chứa 9 cột, không fix chiều cao
-            rowsHtml += `<div class="grid grid-cols-9 border-b border-black/20 ${isWinnerRow ? 'bg-yellow-100' : ''}">`; 
-            
+            rowsHtml += `<div class="grid grid-cols-9 border-b border-black/20 ${isWinnerRow ? 'bg-yellow-100' : ''}">`;
+
             row.forEach(num => {
                 const n = Number(num);
                 const isMarked = n !== 0 && activeNumbers.has(n);
                 const isMissed = n !== 0 && !isMarked && serverSet.has(n);
-                
+
                 let cellBg = n === 0 ? currentEmptyColor : '#FFFFFF';
                 if (isWinnerRow && n !== 0) cellBg = '#fef08a';
 
                 rowsHtml += `
-                    <div class="loto-cell" 
+                    <div class="loto-cell"
                          style="background-color: ${cellBg}"
                          onclick="handleCellClick(${n})">
                         ${n !== 0 ? `
                             <div class="cell-num-box transition-all duration-200
                                 ${isMarked ? 'bg-red-600 !text-white' : 'text-black'}
-                                ${isMissed && !isAutoMode ? 'missed-pulse' : ''} 
+                                ${isMissed && !isAutoMode ? 'missed-pulse' : ''}
                             ">
                                 ${n}
                             </div>
@@ -460,7 +531,7 @@ function renderMyGameTickets() {
         `;
         container.appendChild(ticketCard);
     });
-    
+
     container.scrollTop = scrollPos;
 }
 
@@ -471,14 +542,13 @@ function handleCellClick(num) {
     if (isAutoMode) return; // Đang Auto thì không cho click tay
 
     const n = Number(num);
-    // Chỉ cho phép đánh dấu nếu số đó đã được Nhà cái xổ
     if (serverNumbers.map(s => Number(s)).includes(n)) {
         if (myMarkedNumbers.has(n)) {
             myMarkedNumbers.delete(n);
         } else {
             myMarkedNumbers.add(n);
         }
-        renderMyGameTickets(); // Vẽ lại để cập nhật màu đỏ
+        renderMyGameTickets();
     } else {
         showToast("Số này chưa xổ mà bạn ơi!");
     }
@@ -490,11 +560,10 @@ function handleCellClick(num) {
 function toggleAutoMode() {
     isAutoMode = document.getElementById('auto-toggle').checked;
     const label = document.getElementById('mode-label');
-    
+
     if (isAutoMode) {
         label.innerText = "CHẾ ĐỘ: DÒ TỰ ĐỘNG";
         label.classList.replace('text-yellow-500', 'text-green-400');
-        // Quét lại toàn bộ số đã xổ để đánh dấu ngay lập tức
         serverNumbers.forEach(n => myMarkedNumbers.add(Number(n)));
     } else {
         label.innerText = "CHẾ ĐỘ: DÒ THỦ CÔNG";
@@ -504,106 +573,90 @@ function toggleAutoMode() {
 }
 
 /**
- * Hàm hô KINH !!! Gửi lệnh lên Nhà cái
+ * Hàm hô KINH !!! Gửi lệnh lên Nhà cái (Hỗ trợ nhiều người cùng Kinh)
  */
 function callKinh() {
-    // [MỚI] Ngăn chặn spam nút Kinh khi bảng thông báo VAR đang hiện diện
-    // Tránh việc người chơi bị phạt nhưng vẫn bấm tiếp làm treo máy chủ
-    const modal = document.getElementById('announcement-modal');
-    if (modal && !modal.classList.contains('hidden')) {
-        return showToast("Đang có VAR! Vui lòng chờ giây lát...");
+    // 1. Nếu Nhà cái đã chốt kết quả VAR (thắng hoặc đang phạt 8s), không cho gửi thêm
+    if (currentVarResult) {
+        return showToast("Đang hiển thị kết quả VAR! Vui lòng chờ giây lát...");
     }
 
-    // Sử dụng hàm đối soát chuẩn từ loto-logic.js
+    // 2. Nếu chính người chơi này đã gửi trong đợt hiện tại rồi thì không gửi trùng
+    if (currentClaims && currentClaims[playerId]) {
+        return showToast("Bạn đã hô Kinh rồi! Đang chờ Nhà cái kiểm tra...");
+    }
+
+    // 3. Sử dụng hàm đối soát chuẩn từ loto-logic.js
     const result = checkWin(myTickets, serverNumbers);
 
     if (result.isWin) {
-        // Gửi thông tin chiến thắng lên Firebase để Nhà cái kiểm tra (VAR)
-        db.ref(`rooms/${currentRoomId}/winner`).set({
+        // Ghi vào nhánh riêng theo playerId để không ghi đè người chơi khác
+        db.ref(`rooms/${currentRoomId}/claims/${playerId}`).set({
             name: playerName,
             playerId: playerId,
-            winningRow: result.winningRow, // Gửi hàng số trúng để Host đối chiếu
+            winningRow: result.winningRow,
             ticketIndex: result.ticketIndex,
             rowIndex: result.rowIndex,
-            // THÊM DÒNG NÀY: Gửi vị trí số cuối cùng để Nhà cái đối soát
-            lastNumIndex: result.lastNumIndex, 
-            isVerified: false, 
+            lastNumIndex: result.lastNumIndex,
             timestamp: Date.now()
         });
-        showToast("🔥 CÓ NGƯỜI HÔ KINH! ĐANG CHỜ XÁC NHẬN... 🔥");
+        showToast("🔥 ĐÃ HÔ KINH! ĐANG CHỜ NHÀ CÁI XÁC NHẬN... 🔥");
     } else {
         showToast("⚠️ Chưa đủ số đâu! Đừng kinh bậy nha Thánh.");
     }
 }
 
 /**
- * Hàm xử lý Bật/Tắt nhạc nền Tết - Được gọi khi người dùng tác động vào nút gạt "Nhạc Tết"
+ * Hàm xử lý Bật/Tắt nhạc nền Tết
  */
 function toggleMusic() {
     const music = document.getElementById('bg-music');
     const musicToggle = document.getElementById('music-toggle');
 
-    // 1. Kiểm tra xem nút gạt đang ở trạng thái nào (ON hay OFF)
     const isChecked = musicToggle.checked;
-    
+
     if (isChecked) {
-        // --- TRƯỜNG HỢP: BẬT NHẠC ---
-        music.volume = 0.3; // Thiết lập âm lượng chuẩn (30%) cho nhạc nền
-        
-        // Sử dụng .play() với Promise để xử lý lỗi nếu trình duyệt chặn phát nhạc
+        music.volume = 0.3;
+
         music.play()
             .then(() => {
-                isMusicPlaying = true; // Đánh dấu trạng thái là ĐANG PHÁT để hỗ trợ Audio Ducking
+                isMusicPlaying = true;
                 console.log("Nhạc nền Tết đã bắt đầu phát.");
             })
             .catch(error => {
-                // Nếu trình duyệt chặn (do người dùng chưa bấm gì trên trang), trả nút gạt về OFF
                 console.warn("Phát nhạc thất bại (Cần tương tác người dùng):", error);
-                musicToggle.checked = false; 
+                musicToggle.checked = false;
                 isMusicPlaying = false;
                 showToast("Vui lòng tương tác với trang web để phát nhạc!");
             });
     } else {
-        // --- TRƯỜNG HỢP: TẮT NHẠC ---
         music.pause();
-        isMusicPlaying = false; // Đánh dấu trạng thái là ĐÃ TẮT
+        isMusicPlaying = false;
         console.log("Nhạc nền Tết đã tạm dừng.");
     }
 }
 
 /**
- * Hàm khởi động nhạc nền hệ thống - Được gọi tự động khi người chơi bấm nút "Vào phòng" hoặc "Chơi ngay"
+ * Hàm khởi động nhạc nền hệ thống
  */
 function playBackgroundMusic() {
     const music = document.getElementById('bg-music');
-    const musicToggle = document.getElementById('music-toggle'); // Nút gạt Nhạc Tết mới
-    
-    // Chỉ cố gắng phát nhạc nếu thẻ audio tồn tại và nhạc chưa được đánh dấu là đang phát
-    if (music && !isMusicPlaying) {
-        
-        // 1. Thiết lập âm lượng mặc định (30% để không làm giật mình người chơi)
-        music.volume = 0.3; 
+    const musicToggle = document.getElementById('music-toggle');
 
-        // 2. Thực hiện lệnh phát nhạc
-        // Vì lệnh .play() trả về một Promise, chúng ta xử lý theo 2 hướng thành công/thất bại
+    if (music && !isMusicPlaying) {
+        music.volume = 0.3;
+
         music.play()
             .then(() => {
-                // --- TRƯỜNG HỢP: TRÌNH DUYỆT CHO PHÉP PHÁT ---
-                isMusicPlaying = true; // Cập nhật biến trạng thái toàn cục
-                
-                // Tự động gạt nút Switch trên giao diện sang trạng thái ON (màu xanh)
+                isMusicPlaying = true;
                 if (musicToggle) {
                     musicToggle.checked = true;
                 }
                 console.log("Khởi động nhạc nền thành công.");
             })
             .catch(error => {
-                // --- TRƯỜNG HỢP: TRÌNH DUYỆT CHẶN (Do chưa có tương tác người dùng) ---
                 console.warn("Nhạc nền bị chặn bởi chính sách trình duyệt:", error);
-                
                 isMusicPlaying = false;
-                
-                // Đảm bảo nút Switch trên giao diện ở trạng thái OFF (màu xám)
                 if (musicToggle) {
                     musicToggle.checked = false;
                 }
@@ -619,7 +672,6 @@ function playBackgroundMusic() {
  * Vẽ bảng số nhỏ cho Sảnh chọn vé
  */
 function renderMiniTable(ticket) {
-    // Sử dụng chung cấu trúc grid-cols-9 và loto-cell
     let html = '<div class="border border-black/20 rounded overflow-hidden shadow-inner">';
     ticket.forEach(row => {
         html += `<div class="grid grid-cols-9 border-b border-black/10">`;
@@ -642,11 +694,11 @@ function renderMiniTable(ticket) {
 function updateGameUI() {
     const currentNum = serverNumbers[serverNumbers.length - 1] || "--";
     const currentNumDisplay = document.getElementById('display-current-num');
-    
+
     if (currentNumDisplay && currentNumDisplay.innerText !== currentNum.toString()) {
         currentNumDisplay.innerText = currentNum;
         currentNumDisplay.classList.remove('ball-pop');
-        void currentNumDisplay.offsetWidth; // Thủ thuật restart CSS Animation
+        void currentNumDisplay.offsetWidth;
         currentNumDisplay.classList.add('ball-pop');
     }
 }
@@ -683,97 +735,66 @@ function getUrlParam(name) {
  * @param {number} num - Con số vừa mới xổ từ Nhà cái
  */
 function speakNumber(num) {
-    // 1. KIỂM TRA AN TOÀN (QUAN TRỌNG): Tránh lỗi "Cannot read properties of null"
     const voiceToggle = document.getElementById('voice-toggle');
     const music = document.getElementById('bg-music');
-    
-    // Nếu không tìm thấy nút gạt (đang ở màn hình đăng nhập chẳng hạn) thì thoát luôn
+
     if (!voiceToggle || !num || num === lastSpokenNum) return;
 
-    // Lấy trạng thái bật/tắt
     const isVoiceOn = voiceToggle.checked;
     if (!isVoiceOn) return;
-    
-    // 2. NHẬN DIỆN THIẾT BỊ iOS: iPhone/iPad xử lý âm thanh rất khác biệt
+
     const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) && !window.MSStream;
 
-    // 3. Hủy bỏ các giọng đọc cũ đang dang dở để tránh đọc chồng chéo lên nhau
     window.speechSynthesis.cancel();
 
-    // 4. Khởi tạo đối tượng giọng đọc
     const speech = new SpeechSynthesisUtterance();
-    speech.text = `Số... ${num}`;    // Nội dung đọc
-    speech.lang = 'vi-VN';           // Ngôn ngữ Tiếng Việt
-    speech.rate = isIOS ? 1.0 : 0.9; // Tốc độ đọc (0.9 là vừa nghe, không quá nhanh)
-    speech.pitch = 1;                // Độ cao của giọng
+    speech.text = `Số... ${num}`;
+    speech.lang = 'vi-VN';
+    speech.rate = isIOS ? 1.0 : 0.9;
+    speech.pitch = 1;
 
-    // 5. --- LOGIC AUDIO DUCKING (TỰ ĐỘNG GIẢM NHẠC) ---
-    
-    // Sự kiện: Bắt đầu đọc số
     speech.onstart = () => {
-        // Nếu nhạc đang phát, giảm âm lượng xuống mức cực thấp (5%) để ưu tiên giọng đọc
         if (!isIOS && music && isMusicPlaying) {
-            music.volume = 0.05; 
+            music.volume = 0.05;
         }
     };
-    // Sự kiện: Kết thúc đọc số (hoặc bị hủy)
     speech.onend = () => {
-        // Trả âm lượng nhạc về mức bình thường (30%) sau khi chị Google đọc xong
         if (!isIOS && music && isMusicPlaying) {
             music.volume = 0.3;
         }
     };
 
-    // 6. Tìm giọng Việt (Nên ưu tiên các giọng có tên "Linh" hoặc "Vietnamese")
     const voices = window.speechSynthesis.getVoices();
     const viVoice = voices.find(v => v.lang.includes('vi-VN'));
     if (viVoice) {
         speech.voice = viVoice;
     }
 
-    // 7. Thực hiện phát giọng đọc
     window.speechSynthesis.speak(speech);
-
-    // 8. Ghi nhớ con số đã đọc
-    lastSpokenNum = num; 
+    lastSpokenNum = num;
 }
 
-/**
- * Một số trình duyệt cần "khởi động" danh sách giọng đọc khi vừa load trang
- */
 if (window.speechSynthesis) {
-    // 1. Gán sự kiện lắng nghe khi danh sách giọng đọc thay đổi
     speechSynthesis.onvoiceschanged = () => {
         const voices = speechSynthesis.getVoices();
         console.log("Đã nạp " + voices.length + " giọng đọc.");
     };
-    
-    // 2. Gọi ngay lập tức để kích hoạt trình duyệt nạp danh sách (CỰC KỲ QUAN TRỌNG CHO IOS)
     speechSynthesis.getVoices();
 }
 
 /**
  * Hàm yêu cầu giữ màn hình luôn sáng (Screen Wake Lock)
- * Giúp ngăn điện thoại tự động khóa màn hình hoặc giảm độ sáng khi đang chơi game.
  */
 async function requestWakeLock() {
-    // 1. Kiểm tra xem trình duyệt có hỗ trợ API Wake Lock hay không
     if ('wakeLock' in navigator) {
         try {
-            // 2. Yêu cầu quyền giữ màn hình sáng
-            // Lệnh này trả về một đối tượng "Sentinel" để quản lý việc khóa màn hình
             wakeLock = await navigator.wakeLock.request('screen');
-
             console.log('✅ Chế độ chống tắt màn hình đã được kích hoạt.');
 
-            // 3. Lắng nghe sự kiện "release" (bị nhả quyền)
-            // Quyền này sẽ bị nhả ra nếu người chơi chuyển sang tab khác hoặc thu nhỏ trình duyệt
             wakeLock.addEventListener('release', () => {
                 console.log('⚠️ Chế độ chống tắt màn hình đã bị tạm dừng.');
             });
-
         } catch (err) {
-            // Trường hợp lỗi (thường do hệ thống hoặc cấu hình pin của điện thoại)
             console.warn(`❌ Không thể giữ màn hình sáng: ${err.name}, ${err.message}`);
         }
     } else {
@@ -783,23 +804,15 @@ async function requestWakeLock() {
 
 // Hàm "mồi" giọng nói cho iPhone
 function primeSpeechForIOS() {
-    // Thay vì chuỗi rỗng hoàn toàn, ta dùng một khoảng trắng
-    // Khoảng trắng giúp trình duyệt "nghĩ" là có nội dung nhưng thực tế không phát ra tiếng
-    const dummy = new SpeechSynthesisUtterance(" "); 
-    
-    // Không cần đặt volume = 0, cứ để mặc định cho nó "thật"
+    const dummy = new SpeechSynthesisUtterance(" ");
     window.speechSynthesis.speak(dummy);
-    
     console.log("iOS Speech Engine Primed!");
 }
 
 /**
  * TỰ ĐỘNG XIN LẠI QUYỀN KHI QUAY LẠI TRÌNH DUYỆT
- * Nếu người chơi thoát ra màn hình chính rồi quay lại trình duyệt, 
- * chúng ta cần xin lại quyền Wake Lock ngay lập tức.
  */
 document.addEventListener('visibilitychange', async () => {
-    // Nếu trang web hiện diện trở lại và trước đó đã từng có quyền Wake Lock
     if (wakeLock !== null && document.visibilityState === 'visible') {
         requestWakeLock();
     }
