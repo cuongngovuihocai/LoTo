@@ -1,10 +1,11 @@
 /**
  * HOST.JS - LÔ TÔ TẾT ĐẠI CÁT
- * Bản bảo mật Mức 1 + Mức 2:
- * - Xác thực chủ phòng bằng Firebase Anonymous Auth (hostUid)
- * - Khôi phục trạng thái bàn chơi nếu Host lỡ F5
- * - Khóa cứng & kiểm tra cấu trúc vé khi Bắt đầu (chống F12 sửa vé)
+ * Phiên bản hoàn chỉnh:
+ * - Bảo mật Mức 1 + Mức 2 (hostUid, khóa & đối chiếu vé chống F12)
  * - Hỗ trợ nhiều người cùng "Kinh" (Đồng chiến thắng) + VAR từng vé
+ * - Lồng cầu vật lý 2D (trọng lực rơi đáy + xoáy khí khi quay)
+ * - Bảng số hệ thống 9 cột chuẩn vé dò (1-9, 10-19, ..., 80-90)
+ * - Nhập số vé trực tiếp cho từng người chơi
  */
 
 let roomId = null;
@@ -31,6 +32,14 @@ let currentEvaluatedClaims = [];
 // Lưu dữ liệu người chơi và bản sao vé đã khóa khi bắt đầu ván
 let latestPlayersData = {};
 let lockedPlayerTickets = {};
+
+// Biến mô phỏng vật lý lồng cầu 2D
+const CAGE_BALL_COUNT = 28;
+const CAGE_BALL_RADIUS = 7; // Khớp kích thước 14px trong CSS
+let cageBallsData = [];
+let cageBallsInitialized = false;
+let cageAnimFrameId = null;
+let lastPhysicsTime = 0;
 
 document.addEventListener('DOMContentLoaded', () => {
     initBoardUI();
@@ -68,7 +77,6 @@ function initRoom() {
             showToast("❌ Không thể tạo phòng. Vui lòng tải lại trang!");
         });
     } else {
-        // Kiểm tra quyền chủ phòng khi mở lại link ?room=...
         db.ref(`rooms/${roomId}`).once('value', (snapshot) => {
             if (!snapshot.exists()) {
                 alert("⚠️ Phòng này không tồn tại hoặc đã bị xoá!");
@@ -157,16 +165,42 @@ function setupListeners() {
     });
 }
 
+/**
+ * Vẽ bảng số hệ thống 9 cột chuẩn Lô Tô:
+ * Cột 1: 1-9 | Cột 2: 10-19 | ... | Cột 9: 80-90
+ */
 function initBoardUI() {
     const board = document.getElementById('loto-board');
     if (!board) return;
     board.innerHTML = '';
-    for (let i = 1; i <= 90; i++) {
-        const cell = document.createElement('div');
-        cell.id = `cell-${i}`;
-        cell.className = "number-cell";
-        cell.innerText = i;
-        board.appendChild(cell);
+
+    const columns = [
+        Array.from({ length: 9 }, (_, i) => i + 1),       // Cột 1: 1..9 (9 số)
+        Array.from({ length: 10 }, (_, i) => i + 10),     // Cột 2: 10..19 (10 số)
+        Array.from({ length: 10 }, (_, i) => i + 20),     // Cột 3: 20..29 (10 số)
+        Array.from({ length: 10 }, (_, i) => i + 30),     // Cột 4: 30..39 (10 số)
+        Array.from({ length: 10 }, (_, i) => i + 40),     // Cột 5: 40..49 (10 số)
+        Array.from({ length: 10 }, (_, i) => i + 50),     // Cột 6: 50..59 (10 số)
+        Array.from({ length: 10 }, (_, i) => i + 60),     // Cột 7: 60..69 (10 số)
+        Array.from({ length: 10 }, (_, i) => i + 70),     // Cột 8: 70..79 (10 số)
+        Array.from({ length: 11 }, (_, i) => i + 80)      // Cột 9: 80..90 (11 số)
+    ];
+
+    for (let row = 0; row < 11; row++) {
+        for (let col = 0; col < 9; col++) {
+            const num = columns[col][row];
+            if (num !== undefined) {
+                const cell = document.createElement('div');
+                cell.id = `cell-${num}`;
+                cell.className = "number-cell";
+                cell.innerText = num;
+                board.appendChild(cell);
+            } else {
+                const emptySlot = document.createElement('div');
+                emptySlot.className = "number-cell-empty";
+                board.appendChild(emptySlot);
+            }
+        }
     }
 }
 
@@ -199,21 +233,26 @@ function renderPlayerList(players) {
         item.className = `flex justify-between items-center p-2 rounded-xl border mb-2 transition-all ${statusClass}`;
 
         item.innerHTML = `
-            <div class="flex flex-col flex-1">
+            <div class="flex flex-col flex-1 min-w-0">
                 <div class="flex items-center gap-2">
-                    <div class="w-1.5 h-1.5 rounded-full ${isReady ? 'bg-green-400 shadow-[0_0_5px_#4ade80]' : 'bg-slate-600'}"></div>
-                    <span class="font-bold text-xs ${isApproved ? 'text-green-100' : 'text-red-400'}">${escapeHtml(data.name)}</span>
+                    <div class="w-1.5 h-1.5 rounded-full shrink-0 ${isReady ? 'bg-green-400 shadow-[0_0_5px_#4ade80]' : 'bg-slate-600'}"></div>
+                    <span class="font-bold text-xs truncate ${isApproved ? 'text-green-100' : 'text-red-400'}">${escapeHtml(data.name)}</span>
                 </div>
                 <span class="text-[8px] font-bold uppercase mt-0.5 ${isApproved ? 'text-yellow-600' : 'text-red-500'}">
                     ${isApproved ? (isReady ? '✅ ĐÃ CHỐT VÉ' : `Hạn mức: ${maxV} vé`) : '⚠️ CHỜ CẤP VÉ'}
                 </span>
             </div>
             
-            <div class="flex items-center gap-1 bg-black/40 p-1 rounded-lg ml-2">
+            <div class="flex items-center gap-1 bg-black/40 p-1 rounded-lg ml-2 shrink-0">
                 <button onclick="changeMaxTickets('${id}', ${Math.max(0, maxV - 1)})" 
                     class="bg-red-700 hover:bg-red-600 text-white w-6 h-6 rounded border border-red-500 flex items-center justify-center font-bold transition-colors">-</button>
                 
-                <span class="text-xs font-bold w-5 text-center text-white">${maxV}</span>
+                <input type="number" min="0" max="6" value="${maxV}"
+                    title="Nhập số vé (0-6) rồi nhấn Enter"
+                    onfocus="this.select()"
+                    onchange="handleTicketInput('${id}', this)"
+                    onkeydown="if(event.key==='Enter'){ this.blur(); }"
+                    class="ticket-count-input w-7 h-6 bg-red-950/90 text-yellow-300 text-xs font-black text-center rounded border border-yellow-600/60 focus:border-yellow-400 focus:outline-none">
                 
                 <button onclick="changeMaxTickets('${id}', ${Math.min(6, maxV + 1)})" 
                     class="bg-green-700 hover:bg-green-600 text-white w-6 h-6 rounded border border-green-500 flex items-center justify-center font-bold transition-colors">+</button>
@@ -228,16 +267,21 @@ function renderPlayerList(players) {
     });
 }
 
+function handleTicketInput(pId, inputEl) {
+    let val = parseInt(inputEl.value, 10);
+    if (isNaN(val)) val = 0;
+    val = Math.max(0, Math.min(6, val));
+    inputEl.value = val;
+    changeMaxTickets(pId, val);
+}
+
 function changeMaxTickets(pId, newVal) {
-    if (newVal < 1 || newVal > 6) return;
+    if (newVal < 0 || newVal > 6) return;
     db.ref(`rooms/${roomId}/players/${pId}`).update({ maxTickets: newVal });
 }
 
 // --- KIỂM TRA & KHÓA VÉ HỢP LỆ (CHỐNG GIAN LẬN) ---
 
-/**
- * Kiểm tra vé có đúng cấu trúc Lô Tô chuẩn: 3 hàng x 9 cột, mỗi hàng 5 số từ 1-90, không trùng số
- */
 function isValidTicketStructure(ticket) {
     if (!Array.isArray(ticket) || ticket.length !== 3) return false;
     const uniqueNums = new Set();
@@ -259,9 +303,6 @@ function isValidTicketStructure(ticket) {
     return uniqueNums.size === 15;
 }
 
-/**
- * Chụp & khóa cứng toàn bộ vé hợp lệ của người chơi vào RAM máy Host khi bắt đầu ván
- */
 function lockAllValidPlayerTickets() {
     lockedPlayerTickets = {};
     Object.entries(latestPlayersData || {}).forEach(([pId, pData]) => {
@@ -274,9 +315,6 @@ function lockAllValidPlayerTickets() {
     });
 }
 
-/**
- * Đối chiếu bộ số người chơi báo Kinh có thực sự nằm trên vé đã chốt hay không
- */
 function doesRowExistInPlayerTickets(pId, winningRow) {
     const tickets = lockedPlayerTickets[pId];
     if (!Array.isArray(tickets) || tickets.length === 0) return false;
@@ -381,6 +419,7 @@ function handleDeleteRoom() {
         }, 3000);
     } else {
         clearAllVarTimers();
+        if (cageAnimFrameId) cancelAnimationFrame(cageAnimFrameId);
         db.ref(`rooms/${roomId}`).remove().then(() => {
             window.location.href = 'index.html';
         });
@@ -402,7 +441,6 @@ function startGame() {
     currentEvaluatedClaims = [];
     document.getElementById('winner-modal').classList.add('hidden');
 
-    // Khóa toàn bộ vé hợp lệ của người chơi trước khi quay số
     lockAllValidPlayerTickets();
 
     initBoardUI();
@@ -425,40 +463,200 @@ function startGame() {
     showToast("✨ VẠN SỰ NHƯ Ý - VÁN MỚI BẮT ĐẦU!");
 }
 
-// 1. Tạo bóng lồng cầu
+// ==========================================
+// MÔ PHỎNG VẬT LÝ LỒNG CẦU 2D (TRỌNG LỰC + XOÁY KHÍ)
+// ==========================================
+
 function initCageBalls() {
     const cage = document.getElementById('cage-balls');
+    if (!cage) return;
     cage.innerHTML = '';
-    const colors = ['#ff4d4d', '#ffdb4d', '#4d94ff', '#4dff88', '#ff944d', '#ffffff', '#ef4444', '#facc15', '#3b82f6', '#22c55e', '#f97316', '#ffffff'];
 
-    for (let i = 0; i < 40; i++) {
-        const ball = document.createElement('div');
-        ball.className = "cage-ball";
+    const colors = [
+        '#ff4d4d', '#ffdb4d', '#4d94ff', '#4dff88',
+        '#ff944d', '#f8fafc', '#ef4444', '#facc15',
+        '#3b82f6', '#22c55e', '#f97316', '#e879f9'
+    ];
+
+    cageBallsData = [];
+    cageBallsInitialized = false;
+
+    for (let i = 0; i < CAGE_BALL_COUNT; i++) {
+        const ballEl = document.createElement('div');
+        ballEl.className = "cage-ball";
 
         const color = colors[i % colors.length];
-        ball.style.background = `radial-gradient(circle at 30% 30%, ${color}, #000)`;
+        ballEl.style.background = `radial-gradient(circle at 32% 28%, #ffffff 0%, ${color} 35%, #111827 100%)`;
+        cage.appendChild(ballEl);
 
-        ball.style.top = `${Math.random() * 65 + 18}%`;
-        ball.style.left = `${Math.random() * 75 + 18}%`;
-
-        for (let j = 1; j <= 3; j++) {
-            ball.style.setProperty(`--x${j}`, Math.random() * 80 - 40);
-            ball.style.setProperty(`--y${j}`, Math.random() * 80 - 40);
-        }
-        cage.appendChild(ball);
+        cageBallsData.push({
+            el: ballEl,
+            x: 0,
+            y: 0,
+            vx: 0,
+            vy: 0
+        });
     }
+
+    if (cageAnimFrameId) cancelAnimationFrame(cageAnimFrameId);
+    lastPhysicsTime = performance.now();
+    cageAnimFrameId = requestAnimationFrame(stepCagePhysics);
 }
 
-// 2. Quay số
+function kickoffSpinImpulse() {
+    cageBallsData.forEach((b) => {
+        b.vy -= (4.5 + Math.random() * 5.5);
+        b.vx += (Math.random() - 0.5) * 7;
+    });
+}
+
+function stepCagePhysics(now) {
+    const cage = document.getElementById('cage-balls');
+    if (!cage) return;
+
+    const dt = Math.min((now - lastPhysicsTime) / 16.67, 2);
+    lastPhysicsTime = now;
+
+    const size = cage.clientWidth;
+    if (size > 0) {
+        const radius = size / 2;
+        const cx = radius;
+        const cy = radius;
+        const r = CAGE_BALL_RADIUS;
+        const maxDist = radius - r - 1;
+
+        // Khởi tạo vị trí ban đầu ở nửa trên để rơi xuống đáy khi vừa mở trang
+        if (!cageBallsInitialized) {
+            cageBallsInitialized = true;
+            cageBallsData.forEach((b, idx) => {
+                const angle = (idx / CAGE_BALL_COUNT) * Math.PI * 2;
+                const spread = (0.2 + Math.random() * 0.5) * maxDist;
+                b.x = cx + Math.cos(angle) * spread;
+                b.y = cy + Math.sin(angle) * spread * 0.6 - 10;
+                b.vx = (Math.random() - 0.5) * 2;
+                b.vy = Math.random() * 1.5;
+            });
+        }
+
+        const gravity = isSpinning ? 0.34 : 0.48;
+        const damping = isSpinning ? 0.985 : 0.92;
+        const wallRestitution = isSpinning ? 0.78 : 0.32;
+        const ballRestitution = isSpinning ? 0.72 : 0.25;
+
+        // 1. Cập nhật vận tốc & vị trí
+        for (let i = 0; i < cageBallsData.length; i++) {
+            const b = cageBallsData[i];
+
+            b.vy += gravity * dt;
+
+            if (isSpinning) {
+                const dx = b.x - cx;
+                const dy = b.y - cy;
+                const dist = Math.hypot(dx, dy) || 1;
+
+                // Lực xoáy tròn quanh tâm lồng cầu
+                const tx = -dy / dist;
+                const ty = dx / dist;
+                b.vx += tx * 0.62 * dt;
+                b.vy += ty * 0.62 * dt;
+
+                // Luồng khí thổi từ đáy đẩy bóng bay tung lên
+                if (b.y > cy - 12) {
+                    b.vy -= (1.1 + Math.random() * 0.85) * dt;
+                    b.vx += (Math.random() - 0.5) * 1.3 * dt;
+                }
+            }
+
+            b.vx *= damping;
+            b.vy *= damping;
+
+            b.x += b.vx * dt;
+            b.y += b.vy * dt;
+        }
+
+        // 2. Xử lý va chạm giữa các bóng + thành tròn (lặp 3 lần để xếp chồng chắc chắn ở đáy)
+        const minBallDist = r * 2;
+        for (let iter = 0; iter < 3; iter++) {
+            for (let i = 0; i < cageBallsData.length; i++) {
+                for (let j = i + 1; j < cageBallsData.length; j++) {
+                    const b1 = cageBallsData[i];
+                    const b2 = cageBallsData[j];
+
+                    const dx = b2.x - b1.x;
+                    const dy = b2.y - b1.y;
+                    const dist = Math.hypot(dx, dy);
+
+                    if (dist > 0 && dist < minBallDist) {
+                        const nx = dx / dist;
+                        const ny = dy / dist;
+                        const overlap = (minBallDist - dist) * 0.5;
+
+                        b1.x -= nx * overlap;
+                        b1.y -= ny * overlap;
+                        b2.x += nx * overlap;
+                        b2.y += ny * overlap;
+
+                        if (iter === 0) {
+                            const rvx = b2.vx - b1.vx;
+                            const rvy = b2.vy - b1.vy;
+                            const velAlongNormal = rvx * nx + rvy * ny;
+                            if (velAlongNormal < 0) {
+                                const impulse = -(1 + ballRestitution) * velAlongNormal * 0.5;
+                                b1.vx -= impulse * nx;
+                                b1.vy -= impulse * ny;
+                                b2.vx += impulse * nx;
+                                b2.vy += impulse * ny;
+                            }
+                        }
+                    } else if (dist === 0) {
+                        b2.x += 0.5;
+                    }
+                }
+            }
+
+            // Giữ tất cả bóng nằm gọn bên trong thành tròn lồng cầu
+            for (let i = 0; i < cageBallsData.length; i++) {
+                const b = cageBallsData[i];
+                const dx = b.x - cx;
+                const dy = b.y - cy;
+                const dist = Math.hypot(dx, dy);
+
+                if (dist > maxDist && dist > 0) {
+                    const nx = dx / dist;
+                    const ny = dy / dist;
+                    b.x = cx + nx * maxDist;
+                    b.y = cy + ny * maxDist;
+
+                    if (iter === 0) {
+                        const dot = b.vx * nx + b.vy * ny;
+                        if (dot > 0) {
+                            b.vx -= (1 + wallRestitution) * dot * nx;
+                            b.vy -= (1 + wallRestitution) * dot * ny;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Render lên DOM
+        for (let i = 0; i < cageBallsData.length; i++) {
+            const b = cageBallsData[i];
+            b.el.style.transform = `translate3d(${(b.x - r).toFixed(2)}px, ${(b.y - r).toFixed(2)}px, 0)`;
+        }
+    }
+
+    cageAnimFrameId = requestAnimationFrame(stepCagePhysics);
+}
+
+// Quay số với hiệu ứng lồng cầu xoáy khí
 function drawNumber() {
     if (isSpinning || !isGameRunning || allNumbersPool.length === 0) return;
 
     isSpinning = true;
-    const balls = document.querySelectorAll('#cage-balls div');
     const display = document.getElementById('current-num');
     const loading = document.getElementById('draw-loading');
 
-    balls.forEach(b => b.classList.add('animate-popcorn'));
+    kickoffSpinImpulse();
     display.classList.add('hidden');
     loading.classList.remove('hidden');
 
@@ -476,7 +674,7 @@ function drawNumber() {
         updateProgressBar();
         renderRecentNumbers();
 
-        balls.forEach(b => b.classList.remove('animate-popcorn'));
+        // Tắt gió -> trọng lực kéo bóng rơi xuống đáy lồng cầu
         isSpinning = false;
 
         if (document.getElementById('voice-toggle').checked) speakNumber(nextNum);
@@ -576,15 +774,11 @@ function escapeHtml(str) {
         .replace(/'/g, '&#39;');
 }
 
-/**
- * Chấm điểm VAR cho từng người chơi trong danh sách claims
- */
 function evaluateSingleClaim(claim) {
     const serverHistory = drawnHistory;
     const winningRow = Array.isArray(claim.winningRow) ? claim.winningRow.map(Number) : [];
     const safeName = escapeHtml(claim.name || 'Ẩn danh');
 
-    // 1. KIỂM TRA CHỐNG F12 SỬA VÉ: Đối chiếu với vé đã khóa trên RAM Host
     if (!doesRowExistInPlayerTickets(claim.playerId, winningRow)) {
         return {
             playerId: claim.playerId,
@@ -598,7 +792,6 @@ function evaluateSingleClaim(claim) {
         };
     }
 
-    // 2. Kiểm tra xem các số báo có nằm trong lịch sử đã xổ không
     const isLegit = winningRow.length === 5 && winningRow.every(num => serverHistory.includes(num));
 
     if (!isLegit) {
@@ -614,7 +807,6 @@ function evaluateSingleClaim(claim) {
         };
     }
 
-    // 3. Tự tính vị trí số cuối cùng của hàng trúng để kiểm tra trễ
     let calculatedLastIndex = -1;
     winningRow.forEach(num => {
         const idx = serverHistory.indexOf(num);
@@ -653,9 +845,6 @@ function evaluateSingleClaim(claim) {
     };
 }
 
-/**
- * Xử lý real-time khi có 1 hoặc nhiều người báo Kinh
- */
 function handleClaimsUpdate(claimsObj) {
     const winnerModal = document.getElementById('winner-modal');
 
@@ -860,7 +1049,6 @@ function showToast(msg) {
     }
 }
 
-// Chức năng Đá người chơi
 function kickPlayer(pId) {
     if (confirm("Bạn muốn mời người chơi này ra khỏi phòng?")) {
         db.ref(`rooms/${roomId}/players/${pId}`).remove();
