@@ -87,13 +87,18 @@ button:active { transform: scale(0.95); }
     background: #450a0a;
     border: 2px solid var(--vang-dam);
     color: var(--vang-gold);
-    aspect-ratio: 1/1;
+    aspect-ratio: 4 / 3;
     display: flex;
     align-items: center;
     justify-content: center;
     font-weight: bold;
-    border-radius: 0.5rem;
-    font-size: 0.9rem;
+    border-radius: 0.45rem;
+    font-size: 0.85rem;
+}
+
+.number-cell-empty {
+    aspect-ratio: 4 / 3;
+    pointer-events: none;
 }
 
 .number-cell.active {
@@ -101,19 +106,32 @@ button:active { transform: scale(0.95); }
     color: #450a0a;
     border-color: #ffffff;
     box-shadow: 0 0 15px rgba(250, 204, 21, 0.8);
-    transform: scale(1.1) rotate(2deg);
+    transform: scale(1.08) rotate(2deg);
     z-index: 10;
 }
 
-/* Quả bóng trong lồng cầu */
+/* Quả bóng trong lồng cầu (điều khiển vị trí bằng JS Physics) */
 .cage-ball {
     position: absolute;
-    width: 1rem;  /* w-4 */
-    height: 1rem; /* h-4 */
+    top: 0;
+    left: 0;
+    width: 14px;
+    height: 14px;
     border-radius: 9999px;
-    border: 1px solid rgba(0,0,0,0.2);
-    box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.1);
-    /* Màu nền sẽ được JS gán dynamic */
+    border: 1px solid rgba(0,0,0,0.25);
+    box-shadow: inset -2px -2px 4px rgba(0,0,0,0.45), 0 2px 4px rgba(0,0,0,0.35);
+    will-change: transform;
+    pointer-events: none;
+}
+
+/* Ẩn mũi tên tăng giảm mặc định của ô nhập số vé */
+.ticket-count-input::-webkit-outer-spin-button,
+.ticket-count-input::-webkit-inner-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
+}
+.ticket-count-input {
+    -moz-appearance: textfield;
 }
 
 /* --- 4. GIAO DIỆN VÉ & GRID (PLAYER) --- */
