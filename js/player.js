@@ -1,12 +1,10 @@
 /**
- * PLAYER.JS - PHIÊN BẢN LÔ TÔ TẾT ĐẠI CÁT 2026
- * Bản nâng cấp: Hỗ trợ nhiều người cùng "Kinh" (Đồng chiến thắng)
- * TÍNH NĂNG:
- * - Chống nhân đôi người chơi (Dùng 1 ID duy nhất)
- * - Khống chế số vé tối đa từ Nhà cái (Real-time)
+ * PLAYER.JS - PHIÊN BẢN LÔ TÔ TẾT ĐẠI CÁT 2027
+ * Bản bảo mật Mức 1 + Mức 2 + Hỗ trợ nhiều người cùng "Kinh":
+ * - Định danh người chơi bằng Firebase Anonymous Auth (auth.uid) - chống giả mạo & trùng tab
+ * - Tuân thủ chặt chẽ Firebase Security Rules (chặn sửa vé khi đang chơi, chặn tự nâng maxTickets)
  * - Chế độ Dò Thủ công / Tự động (Manual / Auto)
  * - Hiệu ứng Missed-pulse (Nhắc số khi dò sót)
- * - Tự động tô màu Vàng hàng đủ 5 số
  * - Hỗ trợ nhiều người cùng hô Kinh & hiển thị kết quả Đồng chiến thắng
  */
 
@@ -56,115 +54,111 @@ let currentEmptyColor = TICKET_COLORS[0];
  * Xử lý khi người chơi nhập tên và mã phòng
  */
 function handleJoinRoom() {
-    // GỌI NGAY LẬP TỨC KHI BẤM NÚT
+    // GỌI NGAY LẬP TỨC KHI BẤM NÚT (iOS cần tương tác đồng bộ)
     primeSpeechForIOS();
 
     playerName = document.getElementById('input-name').value.trim();
     currentRoomId = document.getElementById('input-room').value.trim();
 
-    // 1. Kiểm tra đầu vào
-    if (!playerName || !currentRoomId) return showToast("Vui lòng nhập đủ tên và mã phòng!");
+    if (!playerName || !currentRoomId) {
+        return showToast("Vui lòng nhập đủ tên và mã phòng!");
+    }
 
-    // 2. Lấy thông tin đã lưu trong bộ nhớ trình duyệt (LocalStorage) để tránh nick ảo
-    const savedRoom = localStorage.getItem('loto_room_id');
-    const savedId = localStorage.getItem('loto_player_id');
-    const savedName = localStorage.getItem('loto_player_name');
+    if (playerName.length > 30) {
+        playerName = playerName.slice(0, 30);
+        showToast("Tên tối đa 30 ký tự, hệ thống đã tự rút gọn!");
+    }
 
-    // 3. Truy cập Firebase để kiểm tra sự tồn tại của phòng
-    db.ref(`rooms/${currentRoomId}`).once('value', (snapshot) => {
-        if (!snapshot.exists()) return showToast("Phòng này không tồn tại!");
+    // Đăng nhập ẩn danh Firebase trước khi truy cập Database
+    ensureAnonymousAuth()
+        .then((user) => {
+            // Dùng trực tiếp auth.uid làm playerId để khớp Security Rules
+            playerId = user.uid;
 
-        // 4. LOGIC XÁC ĐỊNH ID NGƯỜI CHƠI
-        // Nếu trùng mã phòng + trùng tên đã lưu -> Lấy lại ID cũ (khôi phục trạng thái)
-        if (savedRoom === currentRoomId && savedName === playerName && savedId) {
-            playerId = savedId;
-        } else {
-            // Nếu là người mới hoàn toàn -> Tạo mã ID mới trên Firebase
-            const playerRef = db.ref(`rooms/${currentRoomId}/players`).push();
-            playerId = playerRef.key;
+            db.ref(`rooms/${currentRoomId}`).once('value', (snapshot) => {
+                if (!snapshot.exists()) return showToast("Phòng này không tồn tại!");
 
-            // Lưu lại thông tin mới vào máy người dùng
-            localStorage.setItem('loto_room_id', currentRoomId);
-            localStorage.setItem('loto_player_id', playerId);
-            localStorage.setItem('loto_player_name', playerName);
-        }
+                const myRef = db.ref(`rooms/${currentRoomId}/players/${playerId}`);
 
-        const myRef = db.ref(`rooms/${currentRoomId}/players/${playerId}`);
+                // Chỉ ghi nhánh name (Security Rules cho phép chính chủ ghi name)
+                myRef.update({ name: playerName })
+                    .then(() => {
+                        // Lắng nghe dữ liệu cá nhân (Real-time)
+                        myRef.on('value', (pSnapshot) => {
+                            const data = pSnapshot.val();
+                            if (!data) {
+                                showToast("⚠️ Bạn đã rời phòng hoặc phòng đã đóng!");
+                                return;
+                            }
 
-        // 5. Cập nhật thông tin lên Server (Dùng .update để không làm mất dữ liệu vé cũ nếu có)
-        myRef.update({ name: playerName });
+                            myMaxTickets = data.maxTickets || 0;
+                            const maxDisplay = document.getElementById('max-ticket-display');
+                            if (maxDisplay) maxDisplay.innerText = myMaxTickets;
 
-        // 6. Lắng nghe dữ liệu cá nhân (Real-time)
-        myRef.on('value', (pSnapshot) => {
-            const data = pSnapshot.val();
-            if (!data) return;
+                            const waitOverlay = document.getElementById('selection-waiting-overlay');
+                            if (waitOverlay) {
+                                if (myMaxTickets > 0 || (data.tickets && data.tickets.length > 0)) {
+                                    waitOverlay.classList.add('hidden');
+                                } else {
+                                    waitOverlay.classList.remove('hidden');
+                                }
+                            }
 
-            // Cập nhật hạn mức vé từ Nhà cái
-            myMaxTickets = data.maxTickets || 0;
-            const maxDisplay = document.getElementById('max-ticket-display');
-            if (maxDisplay) maxDisplay.innerText = myMaxTickets;
+                            // TRƯỜNG HỢP A: Người chơi đã có vé (quay lại ván đang chơi)
+                            if (data.tickets && data.tickets.length > 0) {
+                                myTickets = data.tickets;
 
-            // Xử lý Lớp phủ chờ Nhà cái phê duyệt vé
-            const waitOverlay = document.getElementById('selection-waiting-overlay');
-            if (waitOverlay) {
-                // Nếu đã được cấp vé (max > 0) hoặc đã có vé trong tay -> Ẩn lớp phủ
-                if (myMaxTickets > 0 || (data.tickets && data.tickets.length > 0)) {
-                    waitOverlay.classList.add('hidden');
-                } else {
-                    waitOverlay.classList.remove('hidden');
-                }
-            }
+                                if (!document.getElementById('screen-join').classList.contains('hidden')) {
+                                    document.getElementById('screen-join').classList.add('hidden');
+                                    document.getElementById('screen-game').classList.remove('hidden');
 
-            // --- LOGIC ĐIỀU HƯỚNG MÀN HÌNH THÔNG MINH ---
+                                    startListeningToFirebase();
+                                    renderMyGameTickets();
+                                }
+                            }
+                            // TRƯỜNG HỢP B: Người mới chưa có vé
+                            else {
+                                if (!document.getElementById('screen-join').classList.contains('hidden')) {
+                                    document.getElementById('screen-join').classList.add('hidden');
+                                    document.getElementById('screen-selection').classList.remove('hidden');
 
-            // TRƯỜNG HỢP A: Nếu người chơi đã có vé (do quay lại ván đang chơi)
-            if (data.tickets && data.tickets.length > 0) {
-                myTickets = data.tickets;
+                                    if (document.getElementById('sheet-container').innerHTML === "") {
+                                        renderNewSheet();
+                                    }
+                                }
+                            }
+                        });
 
-                // Nếu đang ở màn hình Đăng nhập (vừa mới vào lại)
-                if (!document.getElementById('screen-join').classList.contains('hidden')) {
-                    document.getElementById('screen-join').classList.add('hidden');
-                    document.getElementById('screen-game').classList.remove('hidden');
-
-                    // Khởi động dò lại số và vẽ lại vé
-                    startListeningToFirebase();
-                    renderMyGameTickets();
-                }
-            }
-            // TRƯỜNG HỢP B: Người mới chưa có vé
-            else {
-                // Nếu đang đứng ở màn hình Đăng nhập
-                if (!document.getElementById('screen-join').classList.contains('hidden')) {
-                    document.getElementById('screen-join').classList.add('hidden');
-                    document.getElementById('screen-selection').classList.remove('hidden');
-
-                    // Chỉ render bộ vé mới nếu màn hình lựa chọn đang trống (tránh lặp vé)
-                    if (document.getElementById('sheet-container').innerHTML === "") {
-                        renderNewSheet();
-                    }
-                }
-            }
+                        // Khởi tạo nhạc nền & Wake Lock
+                        if (typeof playBackgroundMusic === "function") {
+                            playBackgroundMusic();
+                        }
+                        if (typeof requestWakeLock === "function") {
+                            requestWakeLock();
+                        }
+                    })
+                    .catch((err) => {
+                        console.error("Lỗi cập nhật thông tin vào phòng:", err);
+                        showToast("❌ Không thể vào phòng! Vui lòng kiểm tra kết nối.");
+                    });
+            }, (err) => {
+                console.error("Lỗi kiểm tra phòng:", err);
+                showToast("❌ Không thể đọc thông tin phòng!");
+            });
+        })
+        .catch((err) => {
+            console.error("Lỗi xác thực Firebase Auth:", err);
+            showToast("❌ Lỗi xác thực! Vui lòng tải lại trang.");
         });
-
-        // 7. KHỞI TẠO CÁC TÍNH NĂNG BỔ TRỢ
-        if (typeof playBackgroundMusic === "function") {
-            playBackgroundMusic();
-        }
-
-        if (typeof requestWakeLock === "function") {
-            requestWakeLock();
-        }
-    });
 }
 
 /**
  * Sinh bộ 6 vé mới và hiển thị ở Sảnh chọn
  */
 function renderNewSheet() {
-    currentSheet = generateLotoSheet(); // Thuật toán từ loto-logic.js
-    selectedIndices.clear();            // Xóa các lựa chọn cũ
+    currentSheet = generateLotoSheet();
+    selectedIndices.clear();
 
-    // Chọn ngẫu nhiên màu cho ô trống của bộ vé này
     currentEmptyColor = TICKET_COLORS[Math.floor(Math.random() * TICKET_COLORS.length)];
 
     const container = document.getElementById('sheet-container');
@@ -208,18 +202,20 @@ function confirmTickets() {
     if (selectedIndices.size === 0) {
         return showToast("Vui lòng chọn ít nhất 1 vé!");
     }
+    if (selectedIndices.size > myMaxTickets) {
+        return showToast(`Bạn chỉ được chọn tối đa ${myMaxTickets} vé!`);
+    }
 
-    // Lọc ra danh sách vé người dùng đã chọn
     myTickets = Array.from(selectedIndices).map(idx => currentSheet[idx]);
 
-    // Cập nhật trạng thái READY và danh sách vé lên Firebase
     const playerRef = db.ref(`rooms/${currentRoomId}/players/${playerId}`);
     playerRef.update({
         tickets: myTickets,
         status: 'READY'
     }, (error) => {
         if (error) {
-            showToast("Lỗi đồng bộ dữ liệu!");
+            console.error("Lỗi chốt vé:", error);
+            showToast("❌ Ván đã bắt đầu hoặc bạn chưa được cấp vé!");
         } else {
             document.getElementById('screen-selection').classList.add('hidden');
             document.getElementById('screen-game').classList.remove('hidden');
@@ -238,7 +234,6 @@ function confirmTickets() {
  * Lắng nghe toàn bộ thay đổi từ Nhà cái (Số xổ, Claims, Kết quả VAR, Reset game)
  */
 function startListeningToFirebase() {
-    // Nếu đã gắn listener cho phòng này rồi (sang ván mới), chỉ cập nhật lại UI
     if (listeningRoomId === currentRoomId) {
         updateGameUI();
         renderAnnouncementState();
@@ -251,7 +246,6 @@ function startListeningToFirebase() {
         try {
             const data = snapshot.val();
 
-            // Bước A: Chuẩn hóa dữ liệu từ Firebase (Xử lý cả mảng và Object)
             let rawList = [];
             if (Array.isArray(data)) {
                 rawList = data;
@@ -259,16 +253,13 @@ function startListeningToFirebase() {
                 rawList = Object.values(data);
             }
 
-            // =============================================================
             // LOGIC PHÁT HIỆN LỆNH RESET
-            // =============================================================
             if (rawList.length === 0 && serverNumbers.length > 0) {
                 const screenGame = document.getElementById('screen-game');
 
                 if (!screenGame.classList.contains('hidden')) {
                     showToast("♻️ VÁN MỚI! MỜI BẠN CHỌN VÉ...");
 
-                    // 1. Dọn dẹp dữ liệu cũ trong máy
                     serverNumbers = [];
                     myMarkedNumbers.clear();
                     myTickets = [];
@@ -278,25 +269,20 @@ function startListeningToFirebase() {
                     currentVarResult = null;
                     document.getElementById('announcement-modal').classList.add('hidden');
 
-                    // 2. Chuyển đổi giao diện về Sảnh Chọn Vé
                     screenGame.classList.add('hidden');
                     document.getElementById('screen-selection').classList.remove('hidden');
 
-                    // 3. Báo cáo trạng thái lên Server
                     db.ref(`rooms/${currentRoomId}/players/${playerId}`).update({
                         status: 'WAITING_FOR_HOST',
                         tickets: []
                     });
 
-                    // 4. Sinh bộ 6 vé mới cho ván mới
                     renderNewSheet();
                     return;
                 }
             }
 
-            // =============================================================
             // LOGIC CẬP NHẬT SỐ BÌNH THƯỜNG
-            // =============================================================
             if (rawList.length > 0) {
                 serverNumbers = rawList.map(n => Number(n));
 
@@ -539,7 +525,7 @@ function renderMyGameTickets() {
  * Xử lý khi người chơi tự tay click vào một ô số
  */
 function handleCellClick(num) {
-    if (isAutoMode) return; // Đang Auto thì không cho click tay
+    if (isAutoMode) return;
 
     const n = Number(num);
     if (serverNumbers.map(s => Number(s)).includes(n)) {
@@ -576,31 +562,33 @@ function toggleAutoMode() {
  * Hàm hô KINH !!! Gửi lệnh lên Nhà cái (Hỗ trợ nhiều người cùng Kinh)
  */
 function callKinh() {
-    // 1. Nếu Nhà cái đã chốt kết quả VAR (thắng hoặc đang phạt 8s), không cho gửi thêm
     if (currentVarResult) {
         return showToast("Đang hiển thị kết quả VAR! Vui lòng chờ giây lát...");
     }
 
-    // 2. Nếu chính người chơi này đã gửi trong đợt hiện tại rồi thì không gửi trùng
     if (currentClaims && currentClaims[playerId]) {
         return showToast("Bạn đã hô Kinh rồi! Đang chờ Nhà cái kiểm tra...");
     }
 
-    // 3. Sử dụng hàm đối soát chuẩn từ loto-logic.js
     const result = checkWin(myTickets, serverNumbers);
 
     if (result.isWin) {
-        // Ghi vào nhánh riêng theo playerId để không ghi đè người chơi khác
         db.ref(`rooms/${currentRoomId}/claims/${playerId}`).set({
             name: playerName,
             playerId: playerId,
             winningRow: result.winningRow,
-            ticketIndex: result.ticketIndex,
-            rowIndex: result.rowIndex,
-            lastNumIndex: result.lastNumIndex,
+            ticketIndex: result.ticketIndex !== undefined ? result.ticketIndex : -1,
+            rowIndex: result.rowIndex !== undefined ? result.rowIndex : -1,
+            lastNumIndex: result.lastNumIndex !== undefined ? result.lastNumIndex : -1,
             timestamp: Date.now()
+        }, (error) => {
+            if (error) {
+                console.error("Lỗi gửi Kinh:", error);
+                showToast("❌ Không thể gửi Kinh! Ván chưa chạy hoặc chưa hợp lệ.");
+            } else {
+                showToast("🔥 ĐÃ HÔ KINH! ĐANG CHỜ NHÀ CÁI XÁC NHẬN... 🔥");
+            }
         });
-        showToast("🔥 ĐÃ HÔ KINH! ĐANG CHỜ NHÀ CÁI XÁC NHẬN... 🔥");
     } else {
         showToast("⚠️ Chưa đủ số đâu! Đừng kinh bậy nha Thánh.");
     }
@@ -668,9 +656,6 @@ function playBackgroundMusic() {
 // 4. HÀM HỖ TRỢ (UI HELPERS)
 // ==========================================
 
-/**
- * Vẽ bảng số nhỏ cho Sảnh chọn vé
- */
 function renderMiniTable(ticket) {
     let html = '<div class="border border-black/20 rounded overflow-hidden shadow-inner">';
     ticket.forEach(row => {
@@ -688,9 +673,6 @@ function renderMiniTable(ticket) {
     return html;
 }
 
-/**
- * Cập nhật Header: Số to vừa xổ và hiệu ứng nhảy số
- */
 function updateGameUI() {
     const currentNum = serverNumbers[serverNumbers.length - 1] || "--";
     const currentNumDisplay = document.getElementById('display-current-num');
@@ -703,9 +685,6 @@ function updateGameUI() {
     }
 }
 
-/**
- * Hiển thị thông báo nhỏ (Toast)
- */
 function showToast(msg, duration = 3000) {
     const toast = document.getElementById('toast');
     if (toast) {
@@ -715,25 +694,15 @@ function showToast(msg, duration = 3000) {
     }
 }
 
-/**
- * Đóng Modal thông báo
- */
 function closeAnnounce() {
     document.getElementById('announcement-modal').classList.add('hidden');
 }
 
-/**
- * Lấy mã phòng từ URL (Nếu có)
- */
 function getUrlParam(name) {
     const urlParams = new URLSearchParams(window.location.search);
     return urlParams.get(name);
 }
 
-/**
- * Hàm đọc số bằng giọng nói (Global Voice)
- * @param {number} num - Con số vừa mới xổ từ Nhà cái
- */
 function speakNumber(num) {
     const voiceToggle = document.getElementById('voice-toggle');
     const music = document.getElementById('bg-music');
@@ -782,9 +751,6 @@ if (window.speechSynthesis) {
     speechSynthesis.getVoices();
 }
 
-/**
- * Hàm yêu cầu giữ màn hình luôn sáng (Screen Wake Lock)
- */
 async function requestWakeLock() {
     if ('wakeLock' in navigator) {
         try {
@@ -802,16 +768,12 @@ async function requestWakeLock() {
     }
 }
 
-// Hàm "mồi" giọng nói cho iPhone
 function primeSpeechForIOS() {
     const dummy = new SpeechSynthesisUtterance(" ");
     window.speechSynthesis.speak(dummy);
     console.log("iOS Speech Engine Primed!");
 }
 
-/**
- * TỰ ĐỘNG XIN LẠI QUYỀN KHI QUAY LẠI TRÌNH DUYỆT
- */
 document.addEventListener('visibilitychange', async () => {
     if (wakeLock !== null && document.visibilityState === 'visible') {
         requestWakeLock();
